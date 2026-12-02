@@ -1,54 +1,59 @@
 # MCP tool reference
 
-[Back to the README](../README.md) · [Configuration](configuration.md) · [Internals](internals.md)
+[README](../README.md) | [Configuration](configuration.md) | [Internals](internals.md)
 
-These are the 12 tools registered by [index.ts](../index.ts). A host may display
-them with a server-name prefix. Inputs and object shapes below use `?` to mark
-optional fields; identifiers and prompt text are strings.
+[index.ts](../index.ts) registers these 12 tools. Your host may add the server
+name to the tool names. In the shapes below, `?` marks an optional field.
+IDs and prompt text are strings.
 
 ## Reading responses
 
-Tools return human-readable text in `content[].text` and machine data in
-`structuredContent`. The shapes below describe **`structuredContent`**, not
-JSON embedded in the human text.
+Tools put the text your host can display in `content[].text` and the data
+your client can read field by field in `structuredContent`. The reply shapes
+below describe the latter.
 
-Check `isError` before treating a call as successful. Some errors return only
-text; partial-spawn and unconfirmed-cancellation errors can also carry useful
-structured data. A successful tool call is not a successful model turn:
-`panel_result`, for example, can successfully retrieve a member in `error`.
+Check `isError` first and read any details the tool returned, especially
+after a partial spawn or an unconfirmed cancellation. When `panel_result`
+succeeds, check the member's status as well, since the saved turn might
+have failed.
 
-Keep the returned `panel_id` and `task_id` values rather than constructing them.
-The former identifies a group; the latter identifies one member's task.
+Save the IDs the server returns. Use `panel_id` for the group and `task_id`
+for a single member.
 
 ## Discover and start
 
 ### `panel_models`
 
-- **Input:** `{}`.
-- **Output:** `{ models: ModelInfo[] }`. Each row has `providerID`, `id`, optional
-  `name` and `family`, plus `variants` and `aliases` arrays.
+Call with `{}` to get `{ models: ModelInfo[] }`, with `providerID`, `id`,
+`variants`, and `aliases` on each row and optional `name` and `family` fields.
 
-Read the rows from `structuredContent.models[]` and copy a row's `providerID`
-and `id` into `members[].model`. The deduplicated response is cached for 60
-seconds per supervisor. This is enumeration, not an inference or entitlement
-check. `variants` contains display names (falling back to IDs), **not runtime
-variant IDs**; see [model selection](configuration.md#model-selection).
+When you pick a model from the catalog, copy its `providerID` and `id` from
+`structuredContent.models[]` into `members[].model`. The supervisor keeps the
+list for 60 seconds, and you can try a turn to see whether your account can
+use the model. The `variants` array holds display names with an ID fallback.
+See [model selection](configuration.md#model-selection) before setting a
+runtime variant.
 
 ### `spawn_panel`
 
-- **Required input:** `packet`, `workdir`, and a nonempty `members` array.
-- **Optional input:** numeric `linger_secs` (default `3600`) and `stall_secs`
-  (default `300`). See [member fields and examples](configuration.md#spawning-members).
-- **Output:** `{ panel_id, manifest_path, spawned }`. Each `spawned` entry has
-  `task_id`, `panel_id`, `name`, numeric `pid`, and `out_dir`.
+Pass `packet`, `workdir`, and a nonempty `members` array. Optional numeric
+timers are `linger_secs` (default `3600`) and `stall_secs` (default `300`).
+See the [member fields and example](configuration.md#spawning-members).
 
-The call waits for process creation, not for member readiness or model output.
-Use status tools next. On a caught partial-spawn failure, `isError` is true and
-the same output shape identifies already-started members and the server-owned
-manifest. Those members are not rolled back; the manifest also records planned
-IDs. Failures before manifest creation may return only an error.
+The response is `{ panel_id, manifest_path, spawned }`. Each entry in
+`spawned` has `task_id`, `panel_id`, `name`, numeric `pid`, and `out_dir`.
+The call returns once the processes are created, so check status to see how
+far they get through SDK startup and the first turn.
+
+If spawning only partly works, the call sets `isError` and returns the same
+shape with any members that got started. They may still be running, and you
+can use the manifest to find IDs assigned to members the server never
+started. A failure before manifest creation may come back as text alone.
 
 ## Watch and collect
+
+The MCP catalog marks these five tools as read-only. Your host decides how to
+use that annotation for approvals.
 
 | Tool | Input | Output |
 | --- | --- | --- |
@@ -60,34 +65,34 @@ IDs. Failures before manifest creation may return only an error.
 
 ### Task status
 
-`TaskInfo` always includes `task_id`, `out_dir`, and the booleans `live`, `stale`,
-`terminal`, and `resumable`. When available, it also includes:
+`TaskInfo` always has `task_id`, `out_dir`, and four booleans: `live`, `stale`,
+`terminal`, and `resumable`. It also includes these fields when available.
 
-- Metadata: `panel_id`, `name`, `model`, `workdir`, `pid`, `spawned_at`.
-- Runner snapshot: `session_id`, `status`, `turn`, `updated_at`,
-  `last_activity_at`, `last_error`.
-- `linger_expires_at` for live `ready`, `idle`, or `error` members.
+- Metadata fields are `panel_id`, `name`, `model`, `workdir`, `pid`, and
+  `spawned_at`.
+- Runner fields are `session_id`, `status`, `turn`, `updated_at`,
+  `last_activity_at`, and `last_error`.
+- Live members in `ready`, `idle`, or `error` have `linger_expires_at`.
 
 Early or failed starts may have no runner snapshot. A dead member is terminal
-even if its last snapshot still says `running`; `ready` is not turn completion.
-See [status field semantics](internals.md#runner-status) for the exact rules.
+even if its last snapshot says `running`. A member in `ready` has a session
+and is about to start its first turn. See
+[runner status](internals.md#runner-status) for the exact rules.
 
-Listing scans task directories, not the manifest's planned-member array.
-`panel_list` returns `tasks: []` when nothing matches, including an unknown
-but valid `panel_id`. `panel_overview` and `panel_results` return an error when
-the panel has no discoverable members; task-specific tools error on an unknown
-task.
+`panel_list` scans task directories. It returns `tasks: []` when nothing
+matches, including for an unknown but valid `panel_id`. `panel_overview` and
+`panel_results` return an error if the panel has no discoverable members.
+A task-specific tool returns an error for an unknown task.
 
 ### Member results
 
-`MemberResult` contains `task_id`, optional `status` and `last_error`, and a
-`result` string holding the accumulated `result.md` contents. If that file does
-not yet exist, `result` is `""`; the human rendering says “no output yet.”
+`MemberResult` includes `task_id`, optional `status` and `last_error`, and a
+`result` string with the saved `result.md` contents. If the file doesn't
+exist yet, `result` is `""` and the text view says “no output yet.”
 
-Results are captured turn sections, not a live token stream or just the newest
-turn. They do not include liveness or turn counters; use a status tool to
-interpret them. Review [capture limits](internals.md#turn-capture) before
-treating an empty result or an `idle` status as evidence of complete output.
+The result contains captured text from all saved turns. Use a status tool
+for liveness and turn counters. See [turn capture](internals.md#turn-capture)
+for what the runner can save when an output is late or missing.
 
 ## Continue
 
@@ -96,17 +101,19 @@ treating an empty result or an `idle` status as evidence of complete output.
 | `panel_send` | `{ task_id, text }` | `{ task_id, queued }` |
 | `panel_broadcast` | `{ panel_id, text }` | `{ panel_id, queued: [{ task_id, queued }] }` |
 
-Each `queued` token is a string such as `followup-1`, without the file's `.txt`
-extension. It acknowledges prompt publication, not execution. Sends require a
-live PID and reject `exited` or `cancelled` snapshots. They may queue while a
-member is running, even though `resumable` is then false.
+A `queued` token such as `followup-1` names the prompt just published,
+without the `.txt` extension. A send requires a live PID and a status other
+than `exited` or `cancelled`. It can queue behind a running turn even while
+`resumable` is false.
 
-Broadcast targets only eligible live members and errors if none qualify.
-Publication is [multi-process-safe](internals.md#multi-process-safe-follow-ups),
-but broadcast is not a transaction: an error may leave earlier members queued.
-Retries are not deduplicated. Record the current turn before sending and watch
-for a later turn; a queued prompt does not extend the linger timer by itself or
-restart a dead runner.
+Broadcast queues a prompt for each eligible live member and returns an error
+if none qualify. After a partial failure, earlier members may already have
+their prompts. Retrying can queue another copy. See
+[follow-up publication](internals.md#multi-process-safe-follow-ups).
+
+Record the current turn before sending and watch for a later one. A prompt
+can stay queued when a runner exits. Queuing alone leaves the linger timer
+as is.
 
 ## Stop and clean up
 
@@ -117,31 +124,32 @@ restart a dead runner.
 | `panel_cancel` | `{ task_id }` | One `CancelResult` object |
 | `panel_cancel_panel` | `{ panel_id }` | `{ panel_id, results: CancelResult[] }` |
 
-`CancelResult` contains `task_id`, optional `status`, and three booleans:
+A `CancelResult` contains `task_id`, optional `status`, and three booleans.
 
-- `process_stopped`: the known PID was observed stopped.
-- `cancellation_acknowledged`: the last runner snapshot says `cancelled`.
-- `cancelled`: **both** conditions hold.
+- `process_stopped` reports that the supervisor observed the known PID stop.
+- `cancellation_acknowledged` reports that the runner last wrote `cancelled`.
+- `cancelled` is true when both conditions hold.
 
-The supervisor requests cancellation, waits up to ten seconds per member, and
-may send `SIGTERM`. Panel cancellation is sequential. A forced stop can leave
-`status: "running"` and `cancelled: false` even when `process_stopped: true`.
-The response has `isError: true` if process stop cannot be confirmed for any
-target. See the [cancellation state machine](internals.md#cancellation-state-machine).
+The supervisor waits up to ten seconds per member and may send `SIGTERM`.
+It works through a panel one member at a time. A forced stop can leave
+`status: "running"` and `cancelled: false` alongside `process_stopped: true`.
+The response sets `isError: true` if the supervisor could not confirm a stop
+for any target. See the
+[cancellation sequence](internals.md#cancellation-state-machine).
 
 ### `panel_cleanup`
 
 | Input | Default | Meaning |
 | --- | --- | --- |
-| `older_than_days?` | `7` | Non-negative number; `0` accepts any known age at or before now. |
+| `older_than_days?` | `7` | Non-negative cutoff. `0` accepts any known age at or before now. |
 | `panel_id?` | All panels | Restrict cleanup to one panel. |
-| `dry_run?` | `true` | Boolean; report candidates without deleting them. |
+| `dry_run?` | `true` | Preview candidates and leave files in place. |
 
-**Output:** `{ dry_run, deleted: string[], skipped: [{ panel_id, reason }] }`.
-In a dry-run, `deleted` lists panels that **would** be deleted.
+The response is `{ dry_run, deleted: string[], skipped: [{ panel_id, reason }] }`.
+In a dry run, `deleted` lists the panels the server would remove.
 
-Cleanup is panel-wide: every discoverable member must be non-live, terminal,
-and old enough, with a known timestamp. In-progress spawns are skipped. It
-removes task directories and manifests, not workdirs or OpenCode database
-sessions, and never cancels live members to make them eligible. Inspect the
-dry-run before setting `dry_run: false`; see [eligibility rules](internals.md#cleanup-eligibility).
+Every discoverable member must be stopped, terminal, and old enough, with
+a known timestamp. Cleanup skips unfinished spawns. It removes task
+directories and manifests. Workdirs and OpenCode sessions stay on disk.
+Check the dry run before setting `dry_run: false`. See
+[cleanup eligibility](internals.md#cleanup-eligibility).

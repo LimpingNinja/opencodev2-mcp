@@ -408,6 +408,7 @@ server.registerTool(
   "panel_status",
   {
     description: "Get status of a spawned panel member. stale=true means a running member has produced no message activity for its stall window.",
+    annotations: { readOnlyHint: true },
     inputSchema: { task_id: TaskId },
     outputSchema: TaskInfo.shape,
   },
@@ -427,6 +428,7 @@ server.registerTool(
   "panel_list",
   {
     description: "List panel members and statuses (scans task directory). Pass panel_id to list one panel.",
+    annotations: { readOnlyHint: true },
     inputSchema: { panel_id: PanelId.optional().describe("Filter to one panel") },
     outputSchema: { tasks: z.array(TaskInfo) },
   },
@@ -447,6 +449,7 @@ server.registerTool(
   "panel_result",
   {
     description: "Fetch a member's accumulated result text (result.md) plus its status.",
+    annotations: { readOnlyHint: true },
     inputSchema: { task_id: TaskId },
     outputSchema: {
       task_id: z.string(),
@@ -545,6 +548,7 @@ server.registerTool(
   "panel_overview",
   {
     description: "Get statuses for every member of one panel (by panel_id from spawn_panel).",
+    annotations: { readOnlyHint: true },
     inputSchema: { panel_id: PanelId },
     outputSchema: { panel_id: z.string(), tasks: z.array(TaskInfo) },
   },
@@ -560,6 +564,7 @@ server.registerTool(
   "panel_results",
   {
     description: "Fetch accumulated results for every member of one panel.",
+    annotations: { readOnlyHint: true },
     inputSchema: { panel_id: PanelId },
     outputSchema: {
       panel_id: z.string(),

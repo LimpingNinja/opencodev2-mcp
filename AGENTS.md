@@ -2,43 +2,47 @@
 
 ## Runtime
 
-Bun only — do not use Node.js, npm, yarn, or pnpm.
+Use Bun throughout the repo.
 
-- `bun <file>` to run scripts (never `node` / `ts-node`)
-- `bun test` for tests (never jest / vitest)
-- `bun install` for dependencies
-- `bunx <pkg> <cmd>` for one-off tools (never `npx`)
+- Run scripts with `bun <file>` and tests with `bun test`.
+- Use `bun install` for dependencies and `bunx <pkg> <cmd>` for one-off tools.
 
-Bun loads `.env` automatically — do not add dotenv.
+Keep Node.js, `ts-node`, Jest, Vitest, npm, Yarn, pnpm, and `npx` out of this
+workflow. Install dependencies before running the tests or typecheck.
+
+Bun loads `.env` on its own, so leave dotenv out of the dependency list.
 
 ## Layout
 
-- `index.ts` — MCP supervisor (stdio transport, 12 tools, spawns detached runners)
-- `runner.ts` — per-member worker process (embedded `@opencode/sdk` host)
-- `contracts.ts` — pure shared helpers, no I/O; keep testable logic here
-- `models-list.ts` — one-shot model enumerator child
-- `contracts.test.ts`, `runner.test.ts` — unit tests for pure helpers plus isolated filesystem behavior
-- `test-mcp.ts` — end-to-end harness over real MCP stdio
-- `check-structured.ts` — read-only smoke check of `content` vs `structuredContent`
-- `docs/` — deeper technical reference
-- `example_skills/` — host-specific consumption examples (devin, muse)
+- `index.ts` runs the stdio MCP supervisor, registers 12 tools, and starts
+  detached runners.
+- `runner.ts` runs one member in an embedded `@opencode/sdk` host.
+- `contracts.ts` holds shared helpers with no I/O.
+- `models-list.ts` lists models in a short-lived child process.
+- `contracts.test.ts` and `runner.test.ts` cover helpers and isolated filesystem
+  behavior.
+- `test-mcp.ts` runs an end-to-end check over MCP stdio.
+- `check-structured.ts` shows the text and structured parts of a read-only reply.
+- `docs/` contains the technical reference.
+- `example_skills/` contains examples for Codex, Devin, and Muse.
 
 ## Conventions
 
-- Keep `contracts.ts` free of I/O so its helpers stay unit-testable.
-- All persistent state lives under `~/.opencodev2-mcp/`; task writes are atomic
-  (temp file + rename). Follow the same pattern for new file state.
-- Member names, task IDs, and panel IDs are validated path components — never
-  join raw user input into filesystem paths.
-- Changes to status fields or tool outputs: update the header docs in
+- Keep `contracts.ts` free of I/O so its helpers stay easy to test.
+- Keep persistent state under `~/.opencodev2-mcp/`. Write state to a temporary
+  file and rename it into place.
+- Validate member names, task IDs, and panel IDs as single path components
+  before joining them into filesystem paths.
+- When status fields or tool outputs change, update the header docs in
   `runner.ts` and the tool reference in `README.md`.
 
 ## Verification
 
 ```sh
-bun test            # unit tests (no engine needed)
-bunx tsc --noEmit   # typecheck
-bun test-mcp.ts     # end-to-end over real stdio (spawns a real member)
+bun test
+bunx tsc --noEmit
+bun test-mcp.ts
 ```
 
-Run `bun test` and `bunx tsc --noEmit` before considering work complete.
+Run the first two before calling the work done. If you're running the third,
+have provider access ready for the members it starts over MCP stdio.

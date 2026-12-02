@@ -1,27 +1,34 @@
 # opencodev2-mcp
 
-Run a panel of pinned-model **OpenCode v2 agents from any MCP host**.
+This is an MCP server for running OpenCode v2 workers from a client such as
+Codex. If you'd like two models to review the same patch, give them the same
+files and prompt, then read their replies in the client you started from. You
+can also give each member a different part of a job.
 
-`opencodev2-panel` is a Bun/TypeScript MCP server for parallel reviews, delegated
-tasks, and cross-model comparisons. Give each member a role, model, and task;
-your host agent supervises the panel and brings the results together. Each
-member embeds `@opencode/sdk` in its own process — no HTTP listener or separate
-OpenCode server required.
+Your MCP client talks to the local supervisor over stdio, and the supervisor
+starts each worker in its own Bun process with `@opencode/sdk` embedded.
 
 ## Quickstart
 
-You need [Bun](https://bun.sh) and provider access configured for local OpenCode
-v2. Runners inherit the MCP server's environment and use OpenCode's local
-database; see [credentials and configuration](docs/configuration.md#credentials).
+You need [Bun](https://bun.sh) and provider access set up in OpenCode v2.
+The runners and model discovery use OpenCode's local database. See
+[credentials and configuration](docs/configuration.md#credentials).
 
-1. Install dependencies in this repository:
+1. From your checkout, install the dependencies.
 
    ```sh
    bun install
    ```
 
-2. Register `bun /absolute/path/to/opencodev2-mcp/index.ts` as a local stdio MCP
-   server. For hosts using an `mcpServers` configuration:
+2. If you're using Codex, register the server with the absolute path to your
+   checkout. The [Codex setup](docs/configuration.md#codex) has the Windows
+   command and instructions for installing the skill.
+
+   ```sh
+   codex mcp add opencodev2-panel -- bun /absolute/path/to/opencodev2-mcp/index.ts
+   ```
+
+   For a host that uses `mcpServers`, add this entry to its configuration.
 
    ```json
    {
@@ -34,169 +41,128 @@ database; see [credentials and configuration](docs/configuration.md#credentials)
    }
    ```
 
-   Use an absolute Bun executable path if your host cannot find `bun` on `PATH`.
-   [OpenCode v2 hosts use a different configuration wrapper](docs/configuration.md#mcp-host-registration).
+   Use the absolute path to Bun if the host can't find it on `PATH`. OpenCode
+   v2 uses [a different configuration format](docs/configuration.md#mcp-host-registration).
 
-3. Restart your MCP host. Confirm the panel tools are available, then call
-   `panel_models` to discover models.
+3. Open a new session in your host and call `panel_list`. If this is your
+   first run, an empty task list is what you should see. You can then call
+   `panel_models` to see which model IDs OpenCode knows about.
 
 ## How panels work
 
-A **panel** is one or more independent members working under a shared
-`panel_id`. Each member has its own `task_id`, OpenCode session, pinned model,
-and optional system prompt, permissions, packet override, and working directory.
-Members do not coordinate automatically; the host collects and synthesizes their work.
+A panel has a shared `panel_id`, while each member has a `task_id`, its own
+OpenCode session, and a pinned model. You can give each member its own system
+prompt, permissions, packet, or working directory if the job calls for it.
 
-The supervisor launches detached runners and keeps prompts, statuses, results,
-and manifests under `~/.opencodev2-mcp/`. Runners can outlive an MCP-server
-restart; use `panel_list` to rediscover them. Persisted results remain readable
-after a runner exits, but this server does **not** restart dead runners.
+The supervisor starts detached runners and keeps prompts, statuses, results,
+and manifests under `~/.opencodev2-mcp/`. If you restart the MCP server, use
+`panel_list` to find the runners again. You can still read saved results after a
+runner exits, though you'll need to spawn a new member to send it more work.
 
-Between turns, runners wait for follow-ups for `linger_secs` (default 3600
-seconds). `idle` means the turn finished, not that the process exited.
+When a runner goes `idle` after a turn, it waits up to `linger_secs` for another
+prompt. If you leave the timer at its default, you have an hour to follow up.
 
 ## Using a panel
 
-1. **Choose live model IDs.** Take `providerID` and `id` from
-   `panel_models`, not remembered model names. Enumeration is **not entitlement**:
-   test a newly selected model with a small one-turn panel before relying on it.
-2. **Write a useful packet.** Include **Goal**, **Context** (paths to read),
-   **Constraints**, **Output format**, and **Done criteria**. These are prompt
-   conventions, not a server-enforced format.
-3. **Call `spawn_panel`** with `packet`, an absolute `workdir`, and a `members`
-   array. Each member needs `name` and `model: { providerID, id }`; use `system`
-   for its role and `packet` for a distinct assignment.
-   See the [spawn example](docs/configuration.md#spawning-members).
-4. **Watch, then collect.** Poll `panel_overview` until members reach `idle`
-   with `turn >= 1`, or report their errors/exits. `ready` is not completion;
-   a live `error` can accept a follow-up. Fetch `panel_results`, verify important
-   claims, and synthesize the answer. Results accumulate across turns.
-5. **Continue or stop.** Check `resumable` and `linger_expires_at` before sending
-   follow-ups, then watch for a new turn—not the previous turn's `idle` status.
-   Cancel members when you no longer need them.
+1. Start with `panel_models` and copy the `providerID` and `id` for each model
+   you want to run. If you're trying a model for the first time, a small
+   one-turn job will tell you whether your account can use it.
+2. Write the packet in plain text, with the goal, the files to read, and any
+   limits on the work. Tell the member what to return and how to check that
+   it's done.
+3. Call `spawn_panel` with the packet, an absolute `workdir`, and a `members`
+   array. Each member needs a name and `model: { providerID, id }`, and you can
+   use `system` to give it a role or set its `packet` to give it a different
+   assignment. The [spawn example](docs/configuration.md#spawning-members) shows
+   the whole call.
+4. Poll `panel_overview` after spawning. At `idle` with `turn >= 1`, look in
+   `panel_results` for the reply under `## Turn 1`. If a member exits early or
+   reports `error`, check `last_error` and whether it's still live. When you
+   have the replies, check anything important against the files or tests.
+5. If you have a follow-up, check `resumable` and `linger_expires_at` before
+   sending it, and keep the current turn number handy so you know which reply
+   to look for next. You can request a stop with `panel_cancel_panel`.
+
+Read-only members can share a checkout. If two members will be editing files,
+give them separate checkouts or worktrees before spawning them. The supervisor
+can make the directories, but you'll need to put the project files there.
+
+If a model takes a while to say anything, give it a longer `stall_secs` when
+you spawn it. The runner's default is 300 seconds without observed progress,
+including the time before the first event. If `panel_overview` shows `stale`,
+keep watching for the runner's own timeout result.
+
+Use the MCP tools to queue follow-ups, even if you have more than one
+supervisor running. Their inbox writes leave each other's prompts in place.
 
 ## Tools
 
-The server exposes **12 tools**, grouped by purpose. See the
-[tool reference](docs/tools.md) for inputs, outputs, and error handling.
+See the [tool reference](docs/tools.md) for arguments and response fields.
 
-### Discover and start
-
-- `panel_models` — list deduplicated models; cached for 60 seconds.
-- `spawn_panel` — launch members; return `panel_id`, `manifest_path`, and member IDs.
-
-### Watch and collect
-
-- `panel_list` — rediscover tasks, optionally filtered by `panel_id`.
-- `panel_status` / `panel_overview` — inspect one `task_id` / an entire `panel_id`.
-- `panel_result` / `panel_results` — retrieve accumulated text for one member / a panel.
-
-### Continue
-
-- `panel_send` — queue a follow-up for one live member.
-- `panel_broadcast` — queue the same follow-up for all eligible live panel members.
-
-### Stop and clean up
-
-- `panel_cancel` / `panel_cancel_panel` — request cancellation and wait for process stop.
-- `panel_cleanup` — remove old, stopped panels' task directories and manifests.
-  **Dry-run by default**, with a seven-day cutoff; inspect candidates before
-  setting `dry_run: false`. Live members are always skipped.
+| If you want to | Use |
+| --- | --- |
+| See available models | `panel_models` lists deduplicated models and caches the list for 60 seconds. |
+| Start a run | `spawn_panel` returns the member IDs, `panel_id`, and `manifest_path`. |
+| Find a run again | `panel_list` accepts an optional `panel_id` filter. |
+| Check progress | `panel_status` for one task or `panel_overview` for the panel. |
+| Read the saved replies | `panel_result` for one task or `panel_results` for the panel. Both include earlier turns. |
+| Send another prompt | `panel_send` for one live member or `panel_broadcast` for eligible live members. |
+| Request a stop | `panel_cancel` for one task or `panel_cancel_panel` for the panel. Both check whether the process stopped. |
+| Clear out old panel files | `panel_cleanup` starts with a seven-day dry run and skips live members. Check the list before setting `dry_run: false`. |
 
 ## Permissions
 
-Every member has a `permission_preset` (default `editor`):
+A member's `permission_preset` sets the starting rules.
 
-- `readonly` starts with catch-all deny, then allows `read`, `glob`, `grep`.
-- `editor` starts with catch-all deny, then allows `read`, `glob`, `grep`,
-  `edit`, `shell`, `webfetch`, `websearch`; explicitly denies
-  `external_directory` and `subagent`. `question` is denied by the catch-all.
-- `full` starts with catch-all allow, then denies `question`. It is broad
-  access, **not unrestricted YOLO**: baseline secret read/edit denies still apply.
+- `readonly` allows `read`, `glob`, and `grep`.
+- `editor`, the default, also allows `edit`, `shell`, `webfetch`, and
+  `websearch`, with explicit denies for `external_directory` and `subagent`.
+- `full` starts by allowing every action and still applies the baseline file
+  rules and the deny for `question`.
 
-The supervisor writes `agent.json` rules in order: preset → custom
-`permissions` (may widen the preset) → `BASELINE_DENY` → question deny. The
-engine uses the last matching rule. The runner enforces this resolved ruleset at
-session level via `sessions.create`: it merges after all agent/config rules and
-child sessions inherit it at creation. Discovered config documents in the
-workdir or **any ancestor up to the filesystem root**, including above the Git
-root, still load (providers, MCP servers, skills), and their permission rules
-append after the runner's agent transform — but they cannot override the
-member's effective policy or make it ask. Child (subagent) sessions run under
-the member's policy, not their agent persona's own rules.
-
-Member `permissions` accept only `allow`/`deny`; the schema rejects `ask`. If
-any evaluation still ends in `ask` (config rules, engine defaults), the runner
-denies it immediately — headless members have no approver, so nothing hangs
-waiting for one. Under unmodified `readonly`/`editor` rules, wholly denied
-tools are hidden from the model, including `todowrite`, `skill`, generated MCP
-actions, and Code Mode `execute`; custom allows can make them available.
-
-`BASELINE_DENY` denies `read` and `edit` for these **exact globs** from
-[`contracts.ts`](contracts.ts):
+The supervisor assembles the rules in this order.
 
 ```text
-".env*", "**/.env*", "*.env"
-"*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "*.keystore"
-"id_rsa*", "**/id_rsa*", "id_ed25519*", "**/id_ed25519*"
-"id_ecdsa*", "**/id_ecdsa*", "id_dsa*", "**/id_dsa*"
-"credentials*", "**/credentials*"
-".netrc", "**/.netrc", ".npmrc", "**/.npmrc", ".pypirc", "**/.pypirc"
-".git-credentials", "**/.git-credentials"
-".ssh/**", "**/.ssh/**", ".aws/**", "**/.aws/**", ".gnupg/**", "**/.gnupg/**"
-".docker/**", "**/.docker/**", ".kube/**", "**/.kube/**", "*.tfvars"
+permission_preset -> custom permissions -> BASELINE_DENY -> question deny
 ```
 
-File resources inside the active Location or its non-root project Git worktree
-are workdir-relative (possibly `../...`); external file resources are absolute.
-`external_directory` checks paths outside **both** boundaries, not containment
-within a member's workdir: files elsewhere in the same Git worktree are internal.
-Whole-value wildcards use `*` (including `/`) and `?`, not character classes.
+OpenCode uses the last matching rule. The runner applies the member's rules
+at session creation, after agent and config rules. Child sessions inherit the
+member's rules. OpenCode still loads providers, MCP servers, skills, and other
+settings discovered in the workdir and its ancestors.
 
-This is an **accidental read/edit guardrail, not a secrets boundary**. `grep`,
-allowed by all presets, matches the search expression rather than the path and
-can dump `.env`; `shell` under `editor`/`full` can `cat` secrets. On macOS,
-case-sensitive globs miss `.ENV`/`x.KEY` even on case-insensitive APFS. An
-innocently named in-repo symlink to external secrets can bypass both read/edit
-globs and `external_directory`. Intentional overcatch includes `.env.example`
-and `src/id_rsa_parser.ts`. **Keep secrets out of workdirs**; there is no
-filesystem sandbox, and trusted config/plugins and allowed shell have broader
-authority. See [permission guidance](docs/configuration.md#permissions).
+Custom permissions accept `allow` and `deny`. The runner denies requests that
+would otherwise pause for approval. With the standard `readonly` and `editor`
+presets, OpenCode hides tools denied across all resources. See
+[permission details](docs/configuration.md#permissions) for the exact baseline
+globs, matching rules, and how to grant specific actions.
 
-## Important pitfalls
-
-- **Give reasoning time.** `stall_secs` defaults to 300 seconds without progress,
-  not total runtime. Increase it for reasoning-heavy models: silent thinking
-  before the first event can look stalled. `stale` is only a display flag.
-- **Separate writers.** Read-only members may share a workdir. Give concurrent
-  writers separate prepared checkouts. The server creates directories, not
-  worktrees or copies; it provides no filesystem sandbox.
-- **Use the follow-up tools.** Publication is multi-process-safe: concurrent MCP
-  servers do not overwrite each other's prompts. A queued prompt is not proof
-  of execution; dead or exited members cannot be resumed.
+The runner has no filesystem sandbox, so keep secrets out of the working copy.
+The baseline globs cover accidental `read` and `edit` calls, and files may
+still be reachable through search results, an allowed shell, or symlinks.
 
 ## Examples and further reading
 
-- Ready-made host skills: [Devin](example_skills/devin/opencode-panel/SKILL.md)
-  and [Muse](example_skills/muse/opencode-panel/SKILL.md), including model selection,
-  watching, and synthesis conventions.
-- [Configuration](docs/configuration.md): authentication, member options, packets,
-  workdirs, and permissions.
-- [Tool reference](docs/tools.md): all 12 tools and their response contracts.
-- [Internals](docs/internals.md): file formats, lifecycle, watchdog, cancellation,
-  cleanup, and regression coverage.
+- Example skills for [Codex](example_skills/codex/opencode-panel/SKILL.md),
+  [Devin](example_skills/devin/opencode-panel/SKILL.md), and
+  [Muse](example_skills/muse/opencode-panel/SKILL.md).
+- [Configuration](docs/configuration.md) covers credentials, packets, working
+  directories, and permissions.
+- [Tool reference](docs/tools.md) lists all 12 tools and their response fields.
+- [Internals](docs/internals.md) covers state files, runner lifecycle,
+  cancellation, cleanup, and tests.
 
 ## Development
 
 ```sh
-bun test                 # helper and local-filesystem tests; no model calls
-bunx tsc --noEmit         # typecheck
+bun test
+bunx tsc --noEmit
 ```
 
-Read [AGENTS.md](AGENTS.md) for repository conventions and
-[integration checks](docs/internals.md#verification) before running the
-credential-dependent smoke test.
+The unit tests run without a model connection. See [AGENTS.md](AGENTS.md) for
+repository conventions and [integration checks](docs/internals.md#verification)
+for the stdio smoke tests.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).

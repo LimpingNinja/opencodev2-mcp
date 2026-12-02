@@ -1,0 +1,10 @@
+interface:
+  display_name: "OpenCode Panel"
+  short_description: "Run OpenCode v2 panels from Codex"
+  default_prompt: "Use $opencode-panel to ask one OpenCode worker for a read-only review of this project."
+dependencies:
+  tools:
+    - type: "mcp"
+      value: "opencodev2-panel"
+      description: "Local OpenCode v2 panel supervisor"
+      transport: "stdio"

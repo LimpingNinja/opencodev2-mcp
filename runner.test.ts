@@ -60,7 +60,8 @@ describe("bootstrap (item 7)", () => {
   });
 
   test("resolveOutDir resolves relative to cwd", () => {
-    expect(resolveOutDir(["--out-dir", "tasks/t1"], "/base")).toBe("/base/tasks/t1");
+    const cwd = tmpTaskDir();
+    expect(resolveOutDir(["--out-dir", "tasks/t1"], cwd)).toBe(join(cwd, "tasks", "t1"));
   });
 
   test("missing agent.json persists error status + fatal event", () => {
@@ -99,12 +100,12 @@ describe("bootstrap (item 7)", () => {
     const dir = tmpTaskDir("ocv2-ok");
     bootstrap(["--out-dir", dir], "/tmp");
     writeFileSync(join(dir, "agent.json"), JSON.stringify({ name: "alpha", model: { id: "m", providerID: "p" } }));
-    const r = bootstrap(["--out-dir", dir, "--workdir", "w", "--linger", "1.5", "--stall", "0"], "/base");
+    const r = bootstrap(["--out-dir", dir, "--workdir", "w", "--linger", "1.5", "--stall", "0"], dir);
     expect(r.ok).toBe(true);
     if (!r.ok) return;
     expect(r.ctx).toMatchObject({
       taskID: "ocv2-ok",
-      workdir: "/base/w",
+      workdir: join(dir, "w"),
       lingerMs: 1500,
       stallMs: 0,
       agentName: "alpha",
