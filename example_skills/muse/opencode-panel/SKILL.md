@@ -24,7 +24,9 @@ If the MCP tools for this server are absent in the current session, say the pane
 
 ## Tools and states
 
-Server tools: `panel_models`, `spawn_panel`, `panel_status`, `panel_list`, `panel_result`, `panel_send`, `panel_cancel`, `panel_overview`, `panel_results`, `panel_broadcast`, `panel_cancel_panel`, `panel_cleanup`.
+Server tools (short names): `panel_models`, `spawn_panel`, `panel_status`, `panel_list`, `panel_result`, `panel_send`, `panel_cancel`, `panel_overview`, `panel_results`, `panel_broadcast`, `panel_cancel_panel`, `panel_cleanup`.
+
+**Callable ids**: in Muse these tools are only callable by their full session id, `mcp__opencodev2_panel.<short name>` — for example `mcp__opencodev2_panel.panel_models` and `mcp__opencodev2_panel.spawn_panel`. Short names in this skill are never callable. Always call the full id. If a call fails with `unknown tool`, copy the exact matching id from the session tool list in the error; never retry the short name.
 
 States: `booting` (starting), `ready` (session up, no turn yet), `running`, `idle` (paused-alive between turns, resumable), `error`, `cancelled`, `exited`.
 
