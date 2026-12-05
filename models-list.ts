@@ -1,11 +1,7 @@
-// models-list.ts — boot embedded host, dump model list as JSON, exit.
-import { OpenCode } from "@opencode/sdk";
+// Start an embedded host long enough to print its model catalog as JSON.
+import { createSdkHost } from "./sdk-host.ts";
 
-const oc = await OpenCode.create({
-  database: {
-    path: `${process.env.HOME}/.local/share/opencode/opencode.db`,
-  },
-});
+const oc = await createSdkHost();
 try {
   const raw = (await oc.model.list({})) as any;
   const arr = Array.isArray(raw) ? raw : (raw?.data ?? []);

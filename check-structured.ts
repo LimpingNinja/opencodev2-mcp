@@ -1,4 +1,4 @@
-// check-structured.ts — start the stdio supervisor, call panel_list, and show
+// Start the stdio supervisor, call panel_list, and show
 // human-readable content next to the machine structuredContent. Read-only.
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";

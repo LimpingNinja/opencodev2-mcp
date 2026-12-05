@@ -1,20 +1,21 @@
 /**
- * runner.ts — per-member panel worker.
+ * Each runner process handles one OpenCode member.
  *
  * Usage:
- *   bun runner.ts --out-dir <dir> [--workdir <dir>] [--linger <secs>] [--stall <secs>]
+ *   bun runner.ts --out-dir <dir> [--workdir <dir>] [--linger <secs>] [--stall <secs>] [--once]
+ *   Workflow workers use --once. They exit after turn 1, leaving its idle/error status and saved reply.
  *
  * Input files (written by the supervisor before spawn):
- *   <dir>/agent.json   { name, system, description?, model: {id, providerID, variant?}, permission_preset?, permissions? }
- *                      permission_preset is informational; the runner uses the resolved permissions.
+ *   <dir>/agent.json   Inline: { name, system?, description?, model, permission_preset?, permissions }
+ *                      Named: { name, profile, model? }. OpenCode resolves the profile in --workdir.
  *   <dir>/packet.md    initial prompt text
  *
  * Control/output files:
  *   <dir>/inbox/followup-<n>.txt  follow-up prompts, consumed in numeric order
  *   <dir>/CANCEL                touch to cancel the current turn and exit
- *   <dir>/status.json           { task_id, session_id?, status, turn, last_error?, updated_at, last_activity_at }
+ *   <dir>/status.json           { task_id, session_id?, status, turn, model?, last_error?, updated_at, last_activity_at }
  *   <dir>/result.md             assistant text, exactly one "## Turn N" section per completed turn
- *   <dir>/events.jsonl          audit log: prompts, per-message assistant/idle records (tokens, cost),
+ *   <dir>/events.jsonl          audit log: installed SDK version at startup, prompts, assistant/idle records (tokens, cost),
  *                               permission events, watchdog + event-stream lifecycle, fatal errors
  *
  * Status values: booting | ready | running | idle | error | cancelled | exited
@@ -34,10 +35,10 @@
  * and marked `error` with last_error "stalled: ...". Progress comes from the engine event stream
  * (primary) and a periodic message-size probe (fallback). SSE keepalives never count as progress.
  *
- * Permissions: the resolved ruleset from agent.json is enforced at session level via
+ * Permissions: the inline ruleset or resolved native profile with final baseline denies is enforced via
  * sessions.create (merged after all agent/config rules, inherited by child sessions) and
  * mirrored on the agent for agent-scoped consumers. A permission.evaluate hook converts any
- * residual `ask` to deny — headless members have no approver — and logs `permission_ask_denied`.
+ * residual `ask` to deny and logs `permission_ask_denied` when the member runs without an approver.
  *
  * Exit codes: 0 normal exit (cancelled / linger timeout); 1 fatal error, with status.json set to
  * `error` + last_error whenever the output dir is known; 2 usage error (--out-dir missing/unusable),
@@ -48,7 +49,7 @@ import type { OpenCode } from "@opencode/sdk";
 import type { Plugin as PluginNS } from "@opencode/plugin";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
-import { BASELINE_DENY, QUESTION_DENY, type PermissionRule } from "./contracts.ts";
+import { BASELINE_DENY, QUESTION_DENY, profileSessionPermissions, type PermissionRule } from "./contracts.ts";
 
 type Client = OpenCode.Interface;
 type Status = "booting" | "ready" | "running" | "idle" | "error" | "cancelled" | "exited";
@@ -86,6 +87,7 @@ export function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promis
 
 export type AgentSpec = {
   name?: string;
+  profile?: string;
   system?: string;
   description?: string;
   mode?: string;
@@ -95,6 +97,7 @@ export type AgentSpec = {
 };
 
 export type RunnerContext = {
+  once: boolean;
   outDir: string;
   taskID: string;
   workdir: string;
@@ -140,7 +143,7 @@ export function flagValue(argv: readonly string[], name: string): string | undef
   return raw;
 }
 
-/** Seconds option → milliseconds. Rejects NaN/negative/empty instead of silently disabling timers. */
+/** Convert seconds to milliseconds, rejecting empty, negative or non-finite timer values. */
 export function parseSeconds(name: string, raw: string | undefined, fallbackSecs: number): number {
   if (raw === undefined) return fallbackSecs * 1000;
   const n = raw.trim() === "" ? Number.NaN : Number(raw);
@@ -198,6 +201,7 @@ export function bootstrap(argv: readonly string[], cwd: string): BootstrapResult
         outDir,
         taskID,
         ...opts,
+        once: argv.includes("--once"),
         inboxDir,
         cancelFile: join(outDir, "CANCEL"),
         statusFile,
@@ -287,7 +291,7 @@ export function normalizeMessageList(raw: any): unknown[] {
   return Array.isArray(list) ? list : [];
 }
 
-/** Newest-first rows (one or more desc pages, store `seq` order) → deduped chronological order. */
+/** Restore chronological order across newest-first pages and drop duplicate message IDs. */
 export function toChronological(newestFirst: readonly unknown[]): Msg[] {
   const ids = new Set<string>();
   const out: Msg[] = [];
@@ -530,7 +534,7 @@ function markActivity() {
 function setStatus(status: Status, extra: Record<string, unknown> = {}) {
   const c = runtime();
   const now = Date.now();
-  writeStatusFile(c.statusFile, buildStatus({ task_id: c.taskID, session_id: sessionID, status, turn }, extra, now, lastActivity));
+  writeStatusFile(c.statusFile, buildStatus({ task_id: c.taskID, session_id: sessionID, status, turn }, { model: c.agent.model, ...extra }, now, lastActivity));
   lastStatusWriteAt = now;
 }
 
@@ -556,6 +560,7 @@ function makeAgentPlugin(P: typeof PluginNS, c: RunnerContext) {
     id: "panel-agent",
     async setup(pctx) {
       await pctx.agent.transform((editor) => {
+        if (agent.profile) return;
         editor.update(c.effectiveAgentName, (a) => {
           a.description = agent.description ?? `Panel agent ${c.agentName}`;
           a.mode = agent.mode ?? "primary";
@@ -690,28 +695,34 @@ async function main(c: RunnerContext) {
   setStatus("booting");
   // Loaded lazily so a module-load failure lands in the caught, status-persisting path
   // (and so tests can import the pure helpers above without loading the SDK).
-  const [{ OpenCode }, { Plugin }] = await Promise.all([import("@opencode/sdk"), import("@opencode/plugin")]);
-  const oc = await OpenCode.create({
-    plugins: [makeAgentPlugin(Plugin, c)],
-    database: {
-      path: `${process.env.HOME}/.local/share/opencode/opencode.db`,
-    },
-  });
-  logEvent({ kind: "host_started", workdir: c.workdir, agent: c.agentName });
+  const [{ createSdkHost, sdkVersion }, { Plugin }] = await Promise.all([import("./sdk-host.ts"), import("@opencode/plugin")]);
+  const oc = await createSdkHost({ plugins: [makeAgentPlugin(Plugin, c)] });
+  logEvent({ kind: "host_started", workdir: c.workdir, agent: c.agentName, sdk_version: sdkVersion });
 
   let watch: EventWatch | undefined;
   try {
+    let permissions = sessionPermissionsFrom(c.agent.permissions);
+    if (c.agent.profile) {
+      const profileID = c.agent.profile;
+      const location = { directory: c.workdir };
+      // SDK 2.1.2 initializes the location's config plugins on model.list.
+      // A cold agent.get can report a missing profile even for a valid file.
+      await oc.model.list({ location });
+      const { data } = await oc.agent.get({ agentID: profileID, location })
+        .catch((cause) => { throw new Error(`Could not load OpenCode agent ${profileID} in ${c.workdir}: ${errMsg(cause)}`); });
+      c.agent.model ??= data.model;
+      if (!c.agent.model) throw new Error(`OpenCode agent ${profileID} has no pinned model. Set model in its definition or pass agent.model.`);
+      permissions = profileSessionPermissions(data.permissions);
+    }
     const s = await oc.sessions.create({
       title: `${c.taskID} (${c.agentName})`,
-      agent: c.effectiveAgentName,
-      model: c.agent.model
-        ? { id: c.agent.model.id, providerID: c.agent.model.providerID, variant: c.agent.model.variant }
-        : undefined,
+      agent: c.agent.profile ?? c.effectiveAgentName,
+      model: c.agent.model,
       location: { directory: c.workdir },
       // Enforcement copy: session rules merge after all agent/config rules and
       // are inherited by child sessions, so discovered config cannot widen,
       // narrow, or ask-ify the operator's resolved member policy.
-      permissions: sessionPermissionsFrom(c.agent.permissions),
+      permissions,
     });
     sessionID = s.id;
     setStatus("ready");
@@ -738,6 +749,7 @@ async function main(c: RunnerContext) {
     };
 
     while (true) {
+      if (c.once && turn > 0) return;
       if (existsSync(c.cancelFile)) {
         await interruptQuietly(oc, s.id);
         setStatus("cancelled");

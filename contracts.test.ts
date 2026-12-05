@@ -7,7 +7,7 @@ import {
   BASELINE_DENY, PERMISSION_PRESETS, PERMISSION_PRESET_NAMES, QUESTION_DENY, cancellationOutcome, cleanupActivityMs,
   computeResumable, computeTerminal, dedupeModels, expandWorkdir,
   isValidMemberName, isValidTaskId, isValidPanelId, nextFollowupNumber, panelCleanupReason,
-  resolvePermissions,
+  profileSessionPermissions, resolvePermissions,
 } from "./contracts.ts";
 
 describe("path-safe identifiers", () => {
@@ -193,6 +193,20 @@ describe("terminal/resumable (S2)", () => {
 });
 
 describe("permission presets", () => {
+  test("native profiles retain their rule order and headless session limits", () => {
+    const rules = profileSessionPermissions([
+      { action: "*", resource: "*", effect: "allow" },
+      { action: "shell", resource: "*", effect: "ask" },
+      { action: "shell", resource: "git status", effect: "allow" },
+    ]);
+    expect(evaluate("shell", "git status", rules).effect).toBe("allow");
+    expect(evaluate("shell", "git push", rules).effect).toBe("deny");
+    expect(evaluate("read", "src/main.ts", rules).effect).toBe("allow");
+    expect(evaluate("read", ".env", rules).effect).toBe("deny");
+    expect(evaluate("question", "*", rules).effect).toBe("deny");
+    expect(evaluate("edit", "main.ts", profileSessionPermissions([])).effect).toBe("deny");
+  });
+
   test("baseline deny and question deny always sit last so member rules cannot override them", () => {
     for (const preset of PERMISSION_PRESET_NAMES) {
       const rules = resolvePermissions(preset);

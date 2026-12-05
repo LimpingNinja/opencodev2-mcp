@@ -28,6 +28,17 @@ import {
 // Importing runner.ts must not start the worker (guarded by import.meta.main); if it did,
 // it would exit this process for lack of --out-dir before any test ran.
 
+test("the embedded host reports the installed OpenCode SDK version", async () => {
+  const { createSdkHost } = await import("./sdk-host.ts");
+  const host = await createSdkHost({ database: { path: ":memory:" } });
+  try {
+    const info = await host.server.info();
+    expect(info.version).toBe(require("@opencode/sdk/package.json").version);
+  } finally {
+    await host.close();
+  }
+});
+
 const tmpRoots: string[] = [];
 function tmpTaskDir(name = "ocv2-test-task"): string {
   const root = mkdtempSync(join(tmpdir(), "runner-test-"));

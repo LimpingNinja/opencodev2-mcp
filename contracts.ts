@@ -81,6 +81,16 @@ const allowAll = (...actions: string[]) => actions.map((a) => rule(a, "allow"));
 /** Final rule of every resolved ruleset: interactive `question` can never be re-allowed. */
 export const QUESTION_DENY: PermissionRule = rule("question", "deny");
 
+/** Keep the SDK's effective profile rules in order and resolve interactive asks headlessly. */
+export function profileSessionPermissions(rules: readonly PermissionRule[]): PermissionRule[] {
+  return [
+    rule("*", "deny"),
+    ...rules.map((entry): PermissionRule => entry.effect === "ask" ? { ...entry, effect: "deny" } : entry),
+    ...BASELINE_DENY,
+    QUESTION_DENY,
+  ];
+}
+
 /**
  * Named standard sets. evaluate() picks the LAST matching rule. readonly/editor
  * open with a catch-all deny and widen with specific allows; full opens with an
@@ -114,8 +124,8 @@ export const PERMISSION_PRESET_NAMES = Object.keys(PERMISSION_PRESETS) as (keyof
  * the operator's spawn-time policy outranks discovered config and any child
  * agent's own ruleset. The leading catch-all in every preset resolves each
  * (action, resource) inside this set, so no config rule can be the last
- * match. Always returns an explicit set — an agent left without permissions
- * is deny-all in the engine, and unset rules depend on engine defaults.
+ * match. Return explicit rules so the member's permissions are defined even
+ * when its agent or the engine would otherwise supply defaults.
  */
 export function resolvePermissions(preset?: string, custom?: readonly PermissionRule[]): PermissionRule[] {
   const name = preset ?? "editor";

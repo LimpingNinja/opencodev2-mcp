@@ -1,5 +1,5 @@
 /**
- * index.ts — opencodev2-panel MCP server (thin supervisor).
+ * The opencodev2-panel MCP server supervises the workers.
  *
  * Spawns detached `bun runner.ts` processes; all state lives on disk under
  * TASKS_ROOT so this server is restartable and crash-safe.
@@ -13,23 +13,25 @@ import { randomUUID } from "node:crypto";
 import {
   existsSync,
   linkSync,
-  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
-  realpathSync,
-  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { join, dirname, resolve, relative, isAbsolute, sep } from "node:path";
+import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { homedir } from "node:os";
 import {
   cancellationOutcome, computeResumable, computeTerminal, dedupeModels, expandWorkdir,
   isValidMemberName, isValidTaskId, isValidPanelId, nextFollowupNumber, panelCleanupReason,
-  PERMISSION_PRESET_NAMES, resolvePermissions,
+  resolvePermissions,
 } from "./contracts.ts";
+import { Member, ModelRef, Profile, SingleAgent, namedMember } from "./agent-schema.ts";
+import { confinedPath, pidAlive, writeAtomicJSON } from "./state-files.ts";
+import { registerWorkflowTools } from "./workflow-tools.ts";
+import { driveWorkflow, type Workers } from "./workflow-engine.ts";
+import { WorkflowStore } from "./workflow-store.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const RUNNER = join(HERE, "runner.ts");
@@ -42,26 +44,6 @@ const PANELS_ROOT = join(homedir(), ".opencodev2-mcp", "panels");
 mkdirSync(TASKS_ROOT, { recursive: true });
 mkdirSync(PANELS_ROOT, { recursive: true });
 
-/** Check containment and reject existing symlinks, including leaf files, before I/O. */
-function confinedPath(root: string, ...parts: string[]): string {
-  const base = realpathSync(root);
-  const path = resolve(base, ...parts);
-  const rel = relative(base, path);
-  if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
-    throw new Error(`refusing path outside ${root}: ${path}`);
-  }
-  let current = base;
-  for (const part of rel.split(sep)) {
-    current = join(current, part);
-    try {
-      if (lstatSync(current).isSymbolicLink()) throw new Error(`refusing symlink: ${current}`);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") break;
-      throw error;
-    }
-  }
-  return path;
-}
 
 function panelManifestPath(panel_id: string) {
   if (!isValidPanelId(panel_id)) throw new Error("invalid panel_id");
@@ -74,43 +56,12 @@ function writePanelManifest(manifest: Record<string, unknown>) {
   writeAtomicJSON(path, tmp, manifest);
 }
 
-function writeAtomicJSON(path: string, tmp: string, value: unknown) {
-  try {
-    writeFileSync(tmp, JSON.stringify(value, null, 1), { flag: "wx" });
-    renameSync(tmp, path);
-  } finally {
-    rmSync(tmp, { force: true });
-  }
-}
 
 const log = (...a: unknown[]) => console.error("[opencodev2]", ...a);
 
-const MemberName = z.string().refine(isValidMemberName, "Use 1-128 ASCII letters/digits, dots, underscores or hyphens; start with a letter/digit");
 const TaskId = z.string().refine(isValidTaskId, "Invalid task_id: expected a single ocv2- identifier");
 const PanelId = z.string().refine(isValidPanelId, "Invalid panel_id: expected a single panel- identifier");
 
-const ModelRef = z.strictObject({
-  id: z.string().describe("Model ID, e.g. global.anthropic.claude-sonnet-5-5"),
-  providerID: z.string().describe("Provider ID, e.g. amazon-bedrock"),
-  variant: z.string().optional().describe("Model variant, e.g. default / high / max"),
-});
-
-const Member = z.strictObject({
-  name: MemberName.describe("Agent/task name, e.g. de-astra (single path-safe identifier)"),
-  system: z.string().optional().describe("System prompt for this member"),
-  description: z.string().optional(),
-  model: ModelRef.describe("Model to pin this member to"),
-  packet: z.string().optional().describe("Per-member prompt override; falls back to shared packet"),
-  workdir: z.string().optional().describe("Override working directory; supports {taskid}, {panel_id}, {name}"),
-  permissions: z
-    .array(z.object({ action: z.string(), resource: z.string(), effect: z.enum(["allow", "deny"]) }))
-    .optional()
-    .describe("Extra allow/deny rules appended after the preset (may widen it); ask is rejected. File resources within the Location/project git worktree are workdir-relative globs; external files use absolute resources. Baseline secret read/edit and question denies are appended last and still win. The resolved ruleset is enforced at session level: discovered config permission rules cannot override it, and any residual permission ask is denied headless instead of hanging."),
-  permission_preset: z
-    .enum(PERMISSION_PRESET_NAMES)
-    .optional()
-    .describe("Named base ruleset (default 'editor': read/glob/grep/edit/shell/web allowed; external_directory outside the Location/project git worktree, subagent and question denied). 'readonly' = read/glob/grep; 'full' = broad access except secret read/edit and question denies. The resolved ruleset is enforced at session level and inherited by child sessions: discovered config and child-agent rules cannot override it, and permission asks are denied headless instead of hanging. The baseline is an accidental read/edit guardrail, NOT a secrets boundary: grep, shell, case variants and symlinks can bypass it. Keep secrets out of workdirs."),
-});
 
 const ModelInfo = z
   .object({
@@ -129,6 +80,7 @@ const TaskInfo = z
     panel_id: z.string().optional(),
     name: z.string().optional(),
     model: ModelRef.passthrough().optional(),
+    profile: z.string().optional(),
     workdir: z.string().optional(),
     out_dir: z.string(),
     pid: z.number().optional(),
@@ -141,6 +93,7 @@ const TaskInfo = z
     status: z.string().optional(),
     turn: z.number().optional(),
     updated_at: z.string().optional(),
+    last_activity_at: z.string().optional(),
     spawned_at: z.string().optional().describe("Supervisor spawn time; cleanup fallback when runner activity is unavailable"),
     last_error: z.string().optional(),
   })
@@ -151,7 +104,7 @@ const TaskInfo = z
 const shortTime = (iso?: string) => (iso ? iso.replace("T", " ").replace(/\.\d+Z$/, "Z") : "?");
 
 function taskLine(t: any): string {
-  return `- \`${t.task_id}\` **${t.name ?? "?"}** on \`${t.model?.id ?? "?"}\` — ${t.status ?? "?"}${t.turn ? `, turn ${t.turn}` : ""} · pid ${t.pid}${t.live ? "" : " (dead)"}${t.stale ? " · **stale**" : ""}`;
+  return `- \`${t.task_id}\` **${t.name ?? "?"}** on \`${t.model?.id ?? "?"}\` (${t.status ?? "?"}${t.turn ? `, turn ${t.turn}` : ""}) · pid ${t.pid}${t.live ? "" : " (dead)"}${t.stale ? " · **stale**" : ""}`;
 }
 
 function taskDir(id: string) {
@@ -180,16 +133,6 @@ function readJSON(p: string): any {
   }
 }
 
-function pidAlive(pid: number | undefined): boolean {
-  if (!Number.isSafeInteger(pid) || !pid || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    // EPERM (and other unknown failures) do not prove that a process has stopped.
-    return (error as NodeJS.ErrnoException).code !== "ESRCH";
-  }
-}
 
 function readTask(id: string) {
   const dir = taskDir(id);
@@ -217,7 +160,8 @@ function readTask(id: string) {
     task_id: id,
     panel_id,
     name: meta.name,
-    model: meta.model,
+    model: status.model ?? meta.model,
+    profile: meta.profile,
     workdir: meta.workdir,
     out_dir: dir,
     pid,
@@ -246,11 +190,11 @@ function resolveTargets(task_id?: string, panel_id?: string): { tasks: any[] } |
   return tasks.length ? { tasks } : { error: `unknown panel_id: ${panel_id}` };
 }
 
-async function spawnRunner(dir: string, workdir: string, linger: number, stall: number): Promise<number> {
+async function spawnRunner(dir: string, workdir: string, linger: number, stall: number, once: boolean): Promise<number> {
   const child = spawn(
     BUN,
-    [RUNNER, "--out-dir", dir, "--workdir", workdir, "--linger", String(linger), "--stall", String(stall)],
-    { detached: true, stdio: "ignore", cwd: HERE, env: process.env },
+    [RUNNER, "--out-dir", dir, "--workdir", workdir, "--linger", String(linger), "--stall", String(stall), ...(once ? ["--once"] : [])],
+    { detached: true, stdio: "ignore", windowsHide: true, cwd: HERE, env: process.env },
   );
   return new Promise((resolvePid, reject) => {
     child.once("error", reject);
@@ -287,120 +231,146 @@ function publishFollowup(task_id: string, text: string): string {
 
 const server = new McpServer({ name: "opencodev2-panel", version: "0.1.0" });
 
+const Spawned = z.object({
+  task_id: z.string(), panel_id: z.string(), name: z.string(), pid: z.number(), out_dir: z.string(),
+});
+
+type LaunchMember = z.infer<typeof Member> | (z.infer<typeof Profile> & { name: string; packet?: string; workdir?: string });
+
+const runArguments = {
+  packet: z.string().describe("Initial prompt text"),
+  workdir: z.string().describe("Working directory for the run"),
+  linger_secs: z.number().optional().describe("Idle seconds a member stays alive for follow-ups (default 3600)"),
+  stall_secs: z.number().optional().describe("Seconds without observed activity before a turn stalls (default 300)"),
+};
+
+async function launchMembers(
+  members: LaunchMember[], packet: string, workdir: string, linger_secs?: number, stall_secs?: number,
+  workflowAssignment?: Parameters<Workers["launch"]>[3],
+) {
+  const linger = linger_secs ?? 3600;
+  const stall = stall_secs ?? 300;
+  // Validate again at the runtime boundary before minting paths or starting anyone.
+  for (const m of members) if (!isValidMemberName(m.name)) throw new Error("invalid member name");
+  const panel_id = `panel-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`;
+  const spawned: z.infer<typeof Spawned>[] = [];
+  const planned = members.map((m) => {
+    // Inline policies can be resolved here. The SDK loads named profiles in the runner's workdir.
+    const profile = "profile" in m ? m.profile : undefined;
+    const agentSpec = "profile" in m ? { name: m.name, profile: m.profile, model: m.model } : {
+      name: m.name, system: m.system, description: m.description, model: m.model,
+      permission_preset: m.permission_preset ?? "editor", permissions: resolvePermissions(m.permission_preset, m.permissions),
+    };
+    const id = `ocv2-${m.name}-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`;
+    const dir = taskDir(id);
+    const memberWorkdir = expandWorkdir(m.workdir ?? workdir, { taskid: id, panel_id, name: m.name });
+    const entry = {
+      task_id: id, panel_id, name: m.name, out_dir: dir, model: m.model, profile, workdir: memberWorkdir,
+      spawn_state: "pending", pid: undefined as number | undefined,
+    };
+    return { m, entry, agentSpec };
+  });
+  const manifest_path = panelManifestPath(panel_id);
+  const manifest = {
+    panel_id,
+    spawned_at: new Date().toISOString(),
+    packet,
+    workdir,
+    linger_secs: linger,
+    stall_secs: stall,
+    status: "spawning",
+    complete: false,
+    members: planned.map(({ entry }) => entry),
+    error: undefined as string | undefined,
+  };
+  // Persist ALL assigned IDs first. A crash or partial failure must not look complete.
+  workflowAssignment?.(planned.map(({ entry: { task_id, panel_id, name } }) => ({ task_id, panel_id, name })));
+  writePanelManifest(manifest);
+  let active: typeof planned[number] | undefined;
+  try {
+    for (const member of planned) {
+      active = member;
+      const { m, entry, agentSpec } = member;
+      const id = entry.task_id;
+      entry.spawn_state = "starting";
+      writePanelManifest(manifest);
+      const meta = {
+        name: m.name, panel_id, model: m.model, profile: entry.profile, workdir: entry.workdir,
+        spawned_at: new Date().toISOString(), linger_secs: linger, stall_secs: stall,
+        pid: undefined as number | undefined,
+      };
+      // Exclusive creation prevents collisions; metadata makes preparation failures discoverable.
+      mkdirSync(taskDir(id));
+      writeTaskMeta(id, meta);
+      mkdirSync(taskPath(id, "inbox"));
+      mkdirSync(entry.workdir, { recursive: true });
+      writeFileSync(taskPath(id, "agent.json"), JSON.stringify(agentSpec));
+      writeFileSync(taskPath(id, "packet.md"), m.packet ?? packet);
+      const pid = await spawnRunner(taskDir(id), entry.workdir, linger, stall, !!workflowAssignment);
+      entry.pid = meta.pid = pid;
+      entry.spawn_state = "started";
+      spawned.push({ task_id: id, panel_id, name: m.name, pid, out_dir: taskDir(id) });
+      writePanelManifest(manifest);
+      writeTaskMeta(id, meta);
+    }
+    manifest.status = "complete";
+    manifest.complete = true;
+    writePanelManifest(manifest);
+  } catch (error) {
+    if (active && active.entry.spawn_state !== "started") active.entry.spawn_state = "failed";
+    manifest.status = "partial";
+    manifest.complete = false;
+    manifest.error = String(error);
+    try { writePanelManifest(manifest); } catch (persistError) { log("partial manifest update failed", panel_id, persistError); }
+    log("partial spawn", panel_id, error);
+    return { panel_id, manifest_path, spawned, error: String(error), failedEntry: active?.entry };
+  }
+  log("spawned", panel_id, spawned.map((s) => s.task_id).join(", "));
+  return { panel_id, manifest_path, spawned };
+}
+
 server.registerTool(
   "spawn_panel",
   {
-    description:
-      "Spawn a panel of opencode agents as detached processes. Each member gets an injected system prompt, a pinned model, and its own working directory. Returns task IDs for polling. Results are written to <out_dir>/result.md on disk and also retrievable via panel_result.",
-    inputSchema: {
-      members: z.array(Member).min(1).describe("Panel members to spawn in parallel"),
-      packet: z.string().describe("Initial prompt text sent to every member"),
-      workdir: z.string().describe("Default working directory for all members"),
-      linger_secs: z.number().optional().describe("Idle seconds a member stays alive for follow-ups (default 3600)"),
-      stall_secs: z.number().optional().describe("Seconds without message activity before a turn is declared stalled (default 300)"),
-    },
-    outputSchema: {
-      panel_id: z.string().describe("Panel grouping id for all members in this call"),
-      manifest_path: z.string().describe("Server-owned panel manifest (no client write needed)"),
-      spawned: z
-        .array(
-          z.object({
-            task_id: z.string(),
-            panel_id: z.string(),
-            name: z.string(),
-            pid: z.number(),
-            out_dir: z.string(),
-          }),
-        )
-        .describe("One entry per spawned member"),
-    },
+    description: "Spawn OpenCode agents in parallel. Each gets a pinned model and a working directory. Returns task IDs for panel_status and panel_result.",
+    inputSchema: { ...runArguments, members: z.array(Member).min(1).describe("Panel members to spawn in parallel") },
+    outputSchema: { panel_id: z.string(), manifest_path: z.string(), spawned: z.array(Spawned) },
   },
   async ({ members, packet, workdir, linger_secs, stall_secs }) => {
-    const linger = linger_secs ?? 3600;
-    const stall = stall_secs ?? 300;
-    // Validate again at the runtime boundary before minting paths or starting anyone.
-    for (const m of members) if (!isValidMemberName(m.name)) throw new Error("invalid member name");
-    const panel_id = `panel-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`;
-    const spawned: any[] = [];
-    const planned = members.map((m) => {
-      // Resolve every policy before any manifest/task writes or runner starts.
-      const permissions = resolvePermissions(m.permission_preset, m.permissions);
-      const id = `ocv2-${m.name}-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`;
-      const dir = taskDir(id);
-      const memberWorkdir = expandWorkdir(m.workdir ?? workdir, { taskid: id, panel_id, name: m.name });
-      const entry = {
-        task_id: id, panel_id, name: m.name, out_dir: dir, model: m.model, workdir: memberWorkdir,
-        spawn_state: "pending", pid: undefined as number | undefined,
-      };
-      return { m, entry, permissions };
-    });
-    const manifest_path = panelManifestPath(panel_id);
-    const manifest = {
-      panel_id,
-      spawned_at: new Date().toISOString(),
-      packet,
-      workdir,
-      linger_secs: linger,
-      stall_secs: stall,
-      status: "spawning",
-      complete: false,
-      members: planned.map(({ entry }) => entry),
-      error: undefined as string | undefined,
+    const { error, panel_id, manifest_path, spawned } = await launchMembers(members, packet, workdir, linger_secs, stall_secs);
+    const result = { panel_id, manifest_path, spawned };
+    const text = error
+      ? `Panel \`${result.panel_id}\` only partially spawned (${result.spawned.length}/${members.length}). Recover member IDs from \`${result.manifest_path}\`. Error: ${error}`
+      : `Spawned ${result.spawned.length} in panel \`${result.panel_id}\`:\n${result.spawned.map(s => `- \`${s.task_id}\` **${s.name}** (pid ${s.pid})`).join("\n")}`;
+    return { structuredContent: result, content: [{ type: "text", text }], ...(error && { isError: true }) };
+  },
+);
+
+server.registerTool(
+  "spawn_agent",
+  {
+    description: "Run one OpenCode worker from an inline definition or a saved OpenCode profile. Poll panel_status with the returned task_id, then read panel_result.",
+    inputSchema: {
+      ...runArguments,
+      linger_secs: runArguments.linger_secs.unwrap().nonnegative().optional(),
+      stall_secs: runArguments.stall_secs.unwrap().nonnegative().optional(),
+      agent: SingleAgent.describe("Pass { profile, name?, model? } or an inline { name, model, system?, description?, permission_preset?, permissions? }."),
+    },
+    outputSchema: Spawned.extend({ manifest_path: z.string(), pid: z.number().optional() }).shape,
+  },
+  async ({ agent, packet, workdir, linger_secs, stall_secs }) => {
+    const member = namedMember(agent);
+    const { panel_id, manifest_path, spawned, failedEntry, error } = await launchMembers([member], packet, workdir, linger_secs, stall_secs);
+    const { task_id, name, pid, out_dir } = (spawned[0] ?? failedEntry)!;
+    const result = { task_id, name, pid, out_dir, panel_id, manifest_path };
+    if (error) return {
+      isError: true, structuredContent: result,
+      content: [{ type: "text", text: `Check task ${task_id} and manifest ${manifest_path} before retrying. ${error}` }],
     };
-    // Persist ALL assigned IDs first. A crash or partial failure must not look complete.
-    writePanelManifest(manifest);
-    let active: typeof planned[number] | undefined;
-    try {
-      for (const member of planned) {
-        active = member;
-        const { m, entry, permissions } = member;
-        const id = entry.task_id;
-        entry.spawn_state = "starting";
-        writePanelManifest(manifest);
-        const meta = {
-          name: m.name, panel_id, model: m.model, workdir: entry.workdir,
-          spawned_at: new Date().toISOString(), linger_secs: linger, stall_secs: stall,
-          pid: undefined as number | undefined,
-        };
-        // Exclusive creation prevents collisions; metadata makes preparation failures discoverable.
-        mkdirSync(taskDir(id));
-        writeTaskMeta(id, meta);
-        mkdirSync(taskPath(id, "inbox"));
-        mkdirSync(entry.workdir, { recursive: true });
-        // Persist the prevalidated set: preset + member rules + baseline deny.
-        writeFileSync(taskPath(id, "agent.json"), JSON.stringify({
-          name: m.name, system: m.system, description: m.description, model: m.model,
-          permission_preset: m.permission_preset ?? "editor", permissions,
-        }));
-        writeFileSync(taskPath(id, "packet.md"), m.packet ?? packet);
-        const pid = await spawnRunner(taskDir(id), entry.workdir, linger, stall);
-        entry.pid = meta.pid = pid;
-        entry.spawn_state = "started";
-        spawned.push({ task_id: id, panel_id, name: m.name, pid, out_dir: taskDir(id) });
-        writePanelManifest(manifest);
-        writeTaskMeta(id, meta);
-      }
-      manifest.status = "complete";
-      manifest.complete = true;
-      writePanelManifest(manifest);
-    } catch (error) {
-      if (active && active.entry.spawn_state !== "started") active.entry.spawn_state = "failed";
-      manifest.status = "partial";
-      manifest.complete = false;
-      manifest.error = String(error);
-      try { writePanelManifest(manifest); } catch (persistError) { log("partial manifest update failed", panel_id, persistError); }
-      log("partial spawn", panel_id, error);
-      return {
-        structuredContent: { panel_id, manifest_path, spawned },
-        content: [{ type: "text", text: `Panel \`${panel_id}\` only partially spawned (${spawned.length}/${members.length}). Recover member IDs from \`${manifest_path}\`. Error: ${String(error)}` }],
-        isError: true,
-      };
-    }
-    log("spawned", panel_id, spawned.map((s) => s.task_id).join(", "));
-    const text = `Spawned ${spawned.length} member${spawned.length === 1 ? "" : "s"} in panel \`${panel_id}\`:\n${spawned
-      .map((s: any) => `- \`${s.task_id}\` **${s.name}** (pid ${s.pid})`)
-      .join("\n")}`;
-    return { structuredContent: { panel_id, manifest_path, spawned }, content: [{ type: "text", text }] };
+    return {
+      structuredContent: result,
+      content: [{ type: "text", text: `Started ${member.name} as ${result.task_id} in ${panel_id}. Check panel_status with that task_id.` }],
+    };
   },
 );
 
@@ -416,8 +386,8 @@ server.registerTool(
     const t = readTask(task_id);
     if (!t) return { content: [{ type: "text", text: `unknown task_id: ${task_id}` }], isError: true };
     const text = [
-      `**${t.name ?? task_id}** — ${t.status ?? "?"}${t.turn ? ` (turn ${t.turn})` : ""}${t.resumable ? " · resumable" : ""}${t.terminal ? " · terminal" : ""}`,
-      `task: \`${t.task_id}\`${t.panel_id ? ` · panel: \`${t.panel_id}\`` : ""} · model: \`${t.model?.providerID ?? "?"}/${t.model?.id ?? "?"}\` · session: \`${t.session_id ?? "—"}\``,
+      `**${t.name ?? task_id}** is ${t.status ?? "in an unknown state"}${t.turn ? ` (turn ${t.turn})` : ""}${t.resumable ? " · resumable" : ""}${t.terminal ? " · terminal" : ""}`,
+      `task: \`${t.task_id}\`${t.panel_id ? ` · panel: \`${t.panel_id}\`` : ""} · model: \`${t.model?.providerID ?? "?"}/${t.model?.id ?? "?"}\` · session: \`${t.session_id ?? "unknown"}\``,
       `pid ${t.pid} ${t.live ? "live" : "dead"}${t.stale ? " · **stale**" : ""} · updated ${shortTime(t.updated_at)}${t.linger_expires_at ? ` · expires ${shortTime(t.linger_expires_at)}` : ""}${t.last_error ? `\nerror: ${t.last_error}` : ""}`,
     ].join("\n");
     return { structuredContent: t, content: [{ type: "text", text }] };
@@ -464,7 +434,7 @@ server.registerTool(
     const resultFile = taskPath(task_id, "result.md");
     const result = existsSync(resultFile) ? readFileSync(resultFile, "utf8") : "";
     const out = { task_id, status: t.status, last_error: t.last_error, result };
-    const meta = `_**${t.name ?? task_id}** — ${t.status ?? "?"}${t.last_error ? ` — ${t.last_error}` : ""}_`;
+    const meta = `_**${t.name ?? task_id}** (${t.status ?? "unknown"})_${t.last_error ? `\nLast error: ${t.last_error}` : ""}`;
     const text = `${meta}\n${result.trim() || "_(no output yet)_"}`;
     return {
       structuredContent: out,
@@ -518,7 +488,7 @@ server.registerTool(
       : r.process_stopped ? "Process stopped; runner did not acknowledge cancellation"
       : r.cancellation_acknowledged ? "Runner acknowledged cancellation; process stop unconfirmed"
       : "Cancellation requested; process stop unconfirmed";
-    const msg = `${outcome} for **${t.name ?? task_id}** — last runner status: ${r.status ?? "?"}`;
+    const msg = `${outcome} for **${t.name ?? task_id}** (last runner status: ${r.status ?? "unknown"})`;
     return { structuredContent: out, content: [{ type: "text", text: msg }], isError: !r.process_stopped };
   },
 );
@@ -555,7 +525,7 @@ server.registerTool(
   async ({ panel_id }) => {
     const tasks = readPanel(panel_id);
     if (!tasks.length) return { content: [{ type: "text", text: `unknown panel_id: ${panel_id}` }], isError: true };
-    const text = `Panel \`${panel_id}\` — ${tasks.length} member(s):\n${tasks.map(taskLine).join("\n")}`;
+    const text = `Panel \`${panel_id}\` has ${tasks.length} ${tasks.length === 1 ? "member" : "members"}.\n\n${tasks.map(taskLine).join("\n")}`;
     return { structuredContent: { panel_id, tasks }, content: [{ type: "text", text }] };
   },
 );
@@ -578,7 +548,7 @@ server.registerTool(
       const f = taskPath(t.task_id, "result.md");
       return { task_id: t.task_id, status: t.status, last_error: t.last_error, result: existsSync(f) ? readFileSync(f, "utf8") : "" };
     });
-    const text = results.map((r: any) => `_**${r.task_id}** — ${r.status ?? "?"}_\n${r.result.trim() || "_(no output yet)_"}`).join("\n\n");
+    const text = results.map((r: any) => `_**${r.task_id}** (${r.status ?? "unknown"})_\n${r.result.trim() || "_(no output yet)_"}`).join("\n\n");
     return { structuredContent: { panel_id, results }, content: [{ type: "text", text }] };
   },
 );
@@ -712,7 +682,7 @@ server.registerTool(
         byProv.set(m.providerID, arr);
       }
       const groups = [...byProv.entries()].map(
-        ([p, ms]) => `**${p}** (${ms.length})\n${ms.map((m) => `- \`${m.id}\`${m.name && m.name !== m.id ? ` — ${m.name}` : ""}`).join("\n")}`,
+        ([p, ms]) => `**${p}** (${ms.length})\n\n${ms.map((m) => `- \`${m.id}\`${m.name && m.name !== m.id ? ` (${m.name})` : ""}`).join("\n")}`,
       );
       return `${models.length} models available:\n\n${groups.join("\n\n")}`;
     };
@@ -738,5 +708,21 @@ server.registerTool(
   },
 );
 
-await server.connect(new StdioServerTransport());
-log("server up");
+const workflowWorkers: Workers = {
+  async launch(jobs, workdir, stall, assigned) {
+    const members = jobs.map(j => ({ ...namedMember(j.agent), workdir: j.workdir, packet: j.packet }));
+    const run = await launchMembers(members, "", workdir, 0, stall, assigned);
+    if (run.error) throw new Error(run.error);
+  },
+  inspect: readTask,
+  output: id => readFileSync(taskPath(id, "result.md"), "utf8").replace(/^\s*## Turn 1\r?\n\r?\n/, ""),
+  stop: async id => (await cancelTask(id)).process_stopped,
+};
+
+if (process.argv[2] === "--workflow-worker") {
+  await driveWorkflow(new WorkflowStore(process.argv[3] ?? ""), workflowWorkers);
+} else {
+  registerWorkflowTools(server, fileURLToPath(import.meta.url));
+  await server.connect(new StdioServerTransport());
+  log("server up");
+}

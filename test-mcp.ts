@@ -1,4 +1,4 @@
-// test-mcp.ts — drives index.ts over real MCP stdio like a host would.
+// Exercise index.ts through the same stdio connection an MCP host uses.
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { dirname, join } from "node:path";
