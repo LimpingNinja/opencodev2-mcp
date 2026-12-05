@@ -2,37 +2,32 @@
 
 [README](../README.md) | [Tool reference](tools.md) | [Internals](internals.md)
 
-When you start a panel, this server gives each runner its settings and leaves
-model execution and permission checks to OpenCode. If you're writing an MCP
-client, the schemas in [index.ts](../index.ts) give the accepted arguments.
+The first thing to check on a new installation is whether the MCP can see
+the same account you use at the OpenCode prompt. Once a worker can answer a
+question, you can give it a project directory and a role of its own.
 
 ## Credentials
 
-Both [runner.ts](../runner.ts) and [models-list.ts](../models-list.ts) open this
-database.
+Workers and model discovery look for saved OpenCode accounts in the same
+database, at `$HOME/.local/share/opencode/opencode.db`. If a provider you
+use from the terminal is missing in your chat, run `opencode debug paths db`
+and compare the path it prints with the one the MCP gets from `HOME`.
+The files under `~/.opencodev2-mcp/` hold the MCP's own runs.
 
-```text
-$HOME/.local/share/opencode/opencode.db
-```
+For a saved login, run `opencode auth login` and check the account with
+`opencode auth list`, then start the MCP under that user with the same
+`HOME`. If your provider takes its key from the environment, set it in
+the MCP host's environment settings, where model discovery and the workers
+can inherit it. For Bedrock, that includes the AWS profile and credentials
+you normally use. [OpenCode accounts](https://opencode.ai/v2/docs/cli/providers)
+and [provider setup](https://opencode.ai/v2/docs/providers) cover the provider side.
 
-Both entrypoints use that fixed path, with panel files kept separately under
-`~/.opencodev2-mcp/`. If a saved account seems to be missing, compare the path
-above with the one printed by `opencode debug paths db`.
-
-- For stored accounts, run `opencode auth login` and check them with
-  `opencode auth list`. Run the MCP server as the same user, with the same
-  `HOME`. See the [OpenCode account guide](https://opencode.ai/v2/docs/cli/providers).
-- For environment credentials, set provider variables through your MCP host's
-  environment settings. The supervisor passes its environment to discovery and
-  the runners.
-- For cloud authentication such as an AWS profile for Bedrock, make the profile
-  and its credentials available to the server process. See the
-  [OpenCode provider guide](https://opencode.ai/v2/docs/providers).
-
-If you're using a subscription or OAuth login, the model catalog can include
-entries your account can't run. Try one small job with the model you picked
-and check the status and result. If it fails, keep the original model ID in
-the error report.
+Once the model appears in `panel_models`, try a short question with a known
+answer. The catalog includes models that a particular account may be unable
+to run, so keep the provider ID, model ID and error from that first turn if
+you need to look into a failure. If you are comparing two installations,
+look for `sdk_version` in the worker's `host_started` event in `events.jsonl`
+to see which copy of the SDK handled that run.
 
 ## MCP host registration
 
@@ -61,10 +56,13 @@ $panelEntry = (Resolve-Path -LiteralPath 'index.ts').Path
 codex mcp add opencodev2-panel --env "HOME=$env:USERPROFILE" -- $bunExe $panelEntry
 ```
 
-Copy the whole [opencode-panel skill](../example_skills/codex/opencode-panel/)
-directory into `~/.agents/skills/` for personal use or into a project's
-`.agents/skills/` for that project. Keep its `agents/openai.yaml` file with
-`SKILL.md`. Codex uses it for the skill label, example prompt, and MCP
+Copy the skill directories you use into `~/.agents/skills/` for personal use
+or into a project's `.agents/skills/` for that project. There are examples for
+[single agents](../example_skills/codex/opencode-agent/),
+[panels](../example_skills/codex/opencode-panel/), and
+[workflow rules](../example_skills/codex/opencode-workflow/). Copy each whole
+directory so its references and `agents/openai.yaml` stay with `SKILL.md`.
+Codex uses the YAML file for the skill label, example prompt, and MCP
 dependency. See the [Codex skills guide](https://developers.openai.com/codex/skills)
 and [MCP setup guide](https://developers.openai.com/codex/mcp).
 
@@ -104,20 +102,97 @@ other clients.
 
 ## Model selection
 
-Call `panel_models` with no arguments. Copy `providerID` and `id` into each
-member's `model`. The supervisor caches the list for 60 seconds. Discovery
-runs in a short-lived embedded host in this repository's directory.
+Call `panel_models` with `{}` and copy the `providerID` and `id` for the model
+you want. The supervisor keeps the list for 60 seconds and refreshes it in
+a short-lived OpenCode host running in this repository's directory.
 
-The list groups rows by provider and model ID after stripping recognized
-region prefixes. The prefixes are `global.`, `us-gov.`, `us.`, `eu.`,
-`au.`, `jp.`, `in.`, `apac.`, and `ca.`. The preferred ID is `global.*`,
-then an unprefixed ID, then `us.*`, then another region. Look in `aliases`
-for the original IDs. OpenCode supplies `family` as display metadata.
+If you use regional model IDs, look in `aliases` for the spelling you use
+with your provider. The catalog groups IDs after stripping `global.`,
+`us-gov.`, `us.`, `eu.`, `au.`, `jp.`, `in.`, `apac.`, or `ca.`.
+Within a group it prefers a `global.*` ID, followed by an unprefixed ID,
+a `us.*` ID, and finally another region. OpenCode supplies `family` for
+display, and `variants` lists distinct display names with an ID as the
+fallback. When you set `model.variant`, use the provider's runtime variant
+ID, which the worker passes on as supplied.
 
-The `variants` array contains distinct display names and falls back to IDs
-when a name is missing. Set `model.variant` only when you know the runtime
-variant ID. The server passes it through to OpenCode. The first model turn
-is where access is checked.
+## Single agents
+
+For an agent you use regularly, save a Markdown file in
+`.opencode/agents/` in your project, or in `~/.config/opencode/agents/`
+to use it across projects. OpenCode discovers project definitions starting
+at the run's workdir and walking up its parent directories. You can also use
+an `agents` entry in `opencode.jsonc`. The runner asks OpenCode for the
+resolved profile, including the settings it merged from those locations.
+
+Here's a read-only reviewer. Save it as `.opencode/agents/team/reviewer.md`
+and replace the model placeholders with IDs from `panel_models`.
+
+```markdown
+---
+description: Checks a change against the surrounding code and tests
+mode: all
+model: "<providerID>/<modelID>"
+permissions:
+  - { action: "*", resource: "*", effect: deny }
+  - { action: read, resource: "*", effect: allow }
+  - { action: glob, resource: "*", effect: allow }
+  - { action: grep, resource: "*", effect: allow }
+---
+
+Trace each reported problem to the line that causes it. Include a small
+example when it helps someone reproduce the problem.
+```
+
+Call `spawn_agent` from your MCP host with the file's OpenCode ID.
+
+```json
+{
+  "agent": { "profile": "team/reviewer" },
+  "workdir": "/absolute/path/to/project",
+  "packet": "Read the retry code in src/queue.ts and check the tests for duplicate submissions."
+}
+```
+
+Use the file's path under `agents/` as its profile ID, dropping the `.md`
+extension. Each component follows the member-name rules. If you'd like a
+different task label, pass `name` alongside `profile`. The worker needs a
+model in either the file or the call, and the call takes precedence. In a
+profile, write `provider/model#variant`. In an MCP call, use
+`{ "providerID": "...", "id": "...", "variant": "..." }` and leave out
+`variant` when you're using the default.
+
+The saved agent brings its system prompt, step limit and effective OpenCode
+permissions into the session. Check the profile before using it for a
+read-only review, since OpenCode's defaults may allow more than you intended.
+The worker converts each `ask` rule to `deny` in place, then appends the
+secret read/edit rules and the question deny. The session and its children
+use the resulting permissions.
+
+For a one-off assignment, put the definition in the call instead.
+
+```json
+{
+  "agent": {
+    "name": "queue-review",
+    "model": { "providerID": "<providerID>", "id": "<modelID>" },
+    "permission_preset": "readonly",
+    "system": "Trace the code path for each finding."
+  },
+  "workdir": "/absolute/path/to/project",
+  "packet": "Check whether cancelling an item can leave it on the retry queue."
+}
+```
+
+An inline agent takes the same role and permission fields as a panel member.
+For either kind of single run, put the workdir, packet, and optional
+`linger_secs` and `stall_secs` in the call. The supervisor supplies the IDs,
+manifest, follow-up inbox, and turn results. It keeps its own task files
+under `~/.opencodev2-mcp/`.
+
+OpenCode also supports display settings, agent modes, and request settings
+in a saved definition. In V2 the old `agent` map is `agents`, `prompt` is
+`system`, and `maxSteps` is `steps`. See the [OpenCode agent reference](https://opencode.ai/docs/agents/)
+and [V1 migration notes](https://opencode.ai/docs/migrate-v1/#agents-and-modes).
 
 ## Spawning members
 
@@ -234,12 +309,14 @@ inside the active Location or its non-root Git worktree. From
 `../src/main.ts`. `external_directory` applies outside both the Location
 and the worktree. File resources there use absolute paths.
 
-The `edit` action covers edits, writes, and patches. For `shell`, the
-resource is the command text. For `glob`, it is the requested pattern. For
-`grep`, it is the search expression. Wildcards match the whole resource.
-`*` includes `/`, so `src/*.ts` also matches nested files. `?` matches one
-character. Character classes are unsupported. Matches are case-sensitive
-on macOS even on a case-insensitive APFS volume.
+A rule's `resource` depends on the action. For `shell` it is the command
+text, for `glob` the requested pattern, and for `grep` the search
+expression. The `edit` action covers writes and patches as well as edits.
+Patterns match the whole resource, with `?` matching one character and
+`*` matching any number, including slashes. For example, `src/*.ts` also
+matches `src/queue/retry.ts`. Matching is case-sensitive even on a
+case-insensitive macOS volume, and the matcher doesn't support character
+classes.
 
 ### Exact baseline globs and limits
 

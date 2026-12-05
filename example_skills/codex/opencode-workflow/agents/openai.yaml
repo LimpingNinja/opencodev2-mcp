@@ -1,0 +1,10 @@
+interface:
+  display_name: "OpenCode Workflow"
+  short_description: "Define and run OpenCode workflow rules"
+  default_prompt: "Use $opencode-workflow to write a ruleset that hands a draft to a reviewer and waits for my answer before revisions."
+dependencies:
+  tools:
+    - type: "mcp"
+      value: "opencodev2-panel"
+      description: "Local OpenCode v2 workflow supervisor"
+      transport: "stdio"

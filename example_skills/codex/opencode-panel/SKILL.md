@@ -5,22 +5,23 @@ description: Run or supervise an OpenCode v2 panel from Codex when the user asks
 
 # OpenCode Panel
 
-Use the `opencodev2-panel` MCP server when the user asks for OpenCode workers.
-Codex's native agents run separately. Discover the tools under the
-`opencodev2-panel` server and call the exact tool identifier Codex shows.
-If an identifier is unknown, check the tool list and retry with the
-matching identifier. If the server is missing, check `codex mcp get
-opencodev2-panel` and open a fresh Codex chat after fixing the registration.
-Use Codex's approval flow when a tool requests approval. OpenCode
-workers run outside Codex's command sandbox and follow the rules below.
+When the user wants several OpenCode workers on the same job, give each
+member its model, role and checkout in a single `spawn_panel` call. The
+panel ID brings their replies back together, even if a different chat
+picks up the review later.
+
+Codex also has native agents. Choose the qualified panel tools under
+`opencodev2-panel`, using Codex's approval flow if a tool asks for it.
+OpenCode workers run outside the Codex command sandbox. If the server is
+missing, check `codex mcp get opencodev2-panel` and open a fresh chat
+after fixing the registration.
 
 ## Tool arguments and replies
 
-Use the exact tool identifier the host exposes. The short names in this
-table identify the operations. Read machine fields from `structuredContent`
-when available. Use the tool's text if the host only shows `content`.
-Check `isError` first and keep any structured details included with an error.
-Use IDs returned by the server.
+The table uses short names for the tools. Check `isError` before reading
+`structuredContent`, and keep any IDs or partial results that came back
+with an error. If the host only shows `content`, use the text reply and
+the qualified tool names in the session's tool list.
 
 | Tool | Arguments | Structured reply |
 | --- | --- | --- |
@@ -43,24 +44,22 @@ liveness. If the needed field is missing, report it as unknown.
 
 ## Set up the run
 
-Collect the job, member count, roles, models, absolute workdir, and
-limits. Before spawning, state the member choices, workdirs, presets,
-and timers.
+Before starting the panel, tell the user which members will run, which
+model and role each will have, where each will work, and what permissions
+and timers you plan to use. Look up shorthand names in `panel_models({})`.
+Each row groups the provider's regional aliases, so preserve an exact ID
+the user gave you if it appears in `aliases`. Otherwise take the matching
+`providerID` and `id` from the row. The `variants` list holds display
+names. Set `model.variant` only for a known runtime variant the user asked for.
 
-Use `panel_models` with `{}` to match requested models. Copy the live
-`providerID` and `id` exactly for shorthand names. An exact requested ID
-can also appear in that row's `aliases`. Keep that requested ID when
-given. Ask if a model is unavailable or ambiguous. The server groups IDs
-by provider and region-stripped ID. `variants` holds display names.
-Use a known runtime variant ID for `model.variant` only when asked.
-Try a live turn when you need to check whether the account can use a model
-from the catalog. If discovery fails or returns no matches, report the tool
-response and check provider setup before spawning.
+If the catalog lookup fails, report what the server returned and check
+the provider setup. Ask about a missing or ambiguous model before launching
+the panel. A small first turn checks whether the account can use the model.
 
-If the user asks you to choose, use the smallest set that fits the
-job and state which models you picked. Ask when a model, cost, or
-number of members needs a user decision. Use the status, result, and
-connection tools directly when the user is checking a run or the server.
+When the user leaves the choice to you, pick the smallest set of models
+that fits the job and name them. Ask when the model, cost or number of
+members needs a decision. For a status or connection check, go directly
+to the appropriate read-only tool.
 
 ### Member settings
 
@@ -144,22 +143,20 @@ converts any remaining `ask` into an immediate deny and logs
 can resolve an ask before that hook. An explicit deny still wins.
 Follow-ups carry prompt text, so changing permissions takes a new member.
 
-The stock `readonly` and `editor` presets hide wholly denied tools, including
-`todowrite`, `skill`, generated MCP actions such as `<server>_<tool>`, and
-Code Mode `execute` and its tools. Allow the named action explicitly
-if the job needs it. An example of a narrow custom grant is
+The stock `readonly` and `editor` presets hide tools denied on every
+resource, including `todowrite`, `skill`, generated MCP actions such as
+`<server>_<tool>`, and Code Mode's `execute` and its tools. If the worker
+only needs to run the tests, you can grant that command with
 `{ "action": "shell", "resource": "bun test", "effect": "allow" }`.
-The `edit` action
-includes writes and patches. For `shell`, `glob`, and `grep`, the resource
-is the command, glob pattern, or search expression.
+For `shell` the resource is the command, for `glob` the pattern, and for
+`grep` the search expression. The `edit` action covers writes and patches.
 
-File rules inside the active Location or its non-root Git worktree use
-paths relative to the workdir. Those can start with `../`. For example,
-from `/work/repo/pkg`, a read of `/work/repo/src/main.ts` in the same
-worktree checks `../src/main.ts`. `external_directory` applies outside
-both boundaries, where file rules use absolute paths. Wildcards match
-the whole resource. `*` includes slashes, `?` matches one character,
-and character classes are unsupported.
+For files inside the active Location or its non-root Git worktree, rules
+match the path relative to the workdir. A worker in `/work/repo/pkg`
+reading `/work/repo/src/main.ts` therefore checks `../src/main.ts`.
+Outside both boundaries, `external_directory` applies and file resources
+are absolute. Patterns match the entire resource, with `*` matching even
+slashes and `?` matching one character. The matcher has no character classes.
 
 `BASELINE_DENY` applies to `read` and `edit` for these globs.
 
@@ -210,26 +207,25 @@ Checks the member should meet before it finishes.
 
 ## Start and watch
 
-Send one `spawn_panel` call for the group. Save its `panel_id`,
-`manifest_path`, and each `spawned` entry. Report the members that started.
-Once the spawn reply confirms process creation, check the panel's status.
-If you get `isError`, look for the assigned IDs in the reply and the manifest.
-Some members may already be running, so check their status before retrying.
-Leave writes to the manifest to the server.
+Call `spawn_panel` once for the group, then keep `panel_id`, `manifest_path`
+and the returned `spawned` entries so you can tell the user which members
+started. If `isError` is set, read the assigned IDs in the reply and
+manifest and check who is running before you retry. The supervisor writes
+the manifest as it goes.
 
-Poll `panel_overview` with that `panel_id` until each requested turn finishes
-or the member fails, stops, or needs input. Poll about every 15 seconds for
-the first two minutes, every 30 seconds through ten minutes, then once a
-minute. At an hour, report members still pending and ask whether to keep
-watching. Give updates after spawn, on status changes, and at one, five,
-and ten minutes, then every five minutes if still busy. Include member
-name, `task_id`, status, turn, liveness, whether it can resume, and expiry
-when paused. Answer a status question from the latest poll and continue
-watching.
+Poll `panel_overview` with the panel ID about every 15 seconds for the
+first two minutes, every 30 seconds through ten minutes, then once a minute.
+Give the user an update at launch, when a member changes status, and at
+one, five and ten minutes, then every five minutes while work continues.
+For each pending member include its name, `task_id`, status, turn, liveness
+and whether it can resume, along with its expiry if paused. If the user
+asks how it's going, check the latest status and continue watching. At an
+hour, report any pending work and ask whether to keep watching.
 
-Always check the returned `live`, `terminal`, `resumable`, and `stale` flags.
-A task can be visible before it has a `status` or `turn`. The runner starts
-at turn 0 and increments `turn` before submitting each prompt.
+A task can appear before it has a `status` or `turn`. Turn 0 means the
+worker has yet to submit a prompt. Since the runner increments `turn` at
+submission, check `live`, `terminal`, `resumable` and `stale` along with
+the saved output to see how the requested turn finished.
 
 | Status or flag | How to read it |
 | --- | --- |
@@ -247,34 +243,30 @@ status write when the fields are available.
 
 ## Collect the results
 
-Fetch `panel_results` for the group. Each entry has `task_id`, `result`,
-and optional `status` and `last_error`. Match entries to the status list
-by `task_id`. The `result` string contains all captured `## Turn N` sections.
-A failed turn can leave a gap in the headings. Find the exact section
-for the turn you requested, even when a later section is present.
-An empty string, placeholder, or missing turn section means there is
-no usable saved reply for that turn. An `idle` status can come with a
-partial capture. Check the reply against the packet's done criteria.
+Fetch `panel_results` for the group and match each `task_id` to its entry
+in the status list. Along with optional `status` and `last_error`, each
+entry has a `result` string containing the saved `## Turn N` sections.
+Look for the heading for the turn you asked for, even when a later turn is
+already on disk. A failed turn can leave a gap, and `idle` can follow a
+partial capture. If all you find is an empty string or a placeholder, say
+which worker and turn still lack a usable reply.
 
-For a progress report when only some members have finished, say how
-many are done and give a brief preliminary answer using verified
-results. End with a pending line giving member, status, elapsed time,
-and expiry if available. Group finishes within about 30 seconds and
-keep watching.
+If some members finish early, check their claims against the files, commands
+or tests in the packet before sharing a preliminary answer. Give the number
+finished and, for each pending member, its name, status, elapsed time and
+expiry if available. Group replies that arrive within about 30 seconds of
+one another and keep watching for the rest.
 
-Use the packet's output headings in the same order for the final answer.
-Lead with the result. Check important claims against actual files,
-commands, or tests, and put any uncertainty next to the claim affected.
-Combine repeated findings. Explain disagreements in the section they
-affect, with evidence and any open question. Give a per-member comparison
-after the main answer when the user asks for it.
+For the final answer, use the packet's headings in order. A finding shared
+by two reviewers needs one explanation, while a disagreement belongs beside
+the file, test or other evidence that would settle it. Include a per-member
+comparison when the user asks for one. Put anything the workers couldn't
+verify in the packet's verification section, or under `Evidence and verification`
+if it has none.
 
-End with the relevant coverage and verification limits. Use the packet's
-section for that when it has one. A short `Evidence and verification`
-section works when the packet has no place for it. Then give a short
-`Run details` section with `panel_id`, `manifest_path`, and each member's
-name, model, final status, and `task_id`. Include `linger_expires_at` and
-the available follow-up or stop tools when a member can still resume.
+Under `Run details`, give the `panel_id`, `manifest_path` and each member's
+name, model, final status and `task_id`. If a member can still take a
+question, include `linger_expires_at` and its follow-up or stop tools.
 
 ## Return to a run
 

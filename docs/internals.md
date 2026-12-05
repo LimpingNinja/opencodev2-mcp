@@ -17,26 +17,34 @@ MCP host -> stdio -> index.ts (supervisor)
                        +-- models-list.ts (short-lived discovery host)
 ```
 
-The supervisor uses its own Bun executable (`process.execPath`) to start each
-runner with `detached: true`, ignored stdio, and an inherited environment, then
-calls `unref()` on the child. Inside the runner, an `@opencode/sdk` plugin
-registers a hidden agent named `<name>--<task_id>` with the requested model.
-The task ID lets you reuse display names across runs. The runner creates a
-session in the member's workdir and enforces the resolved permissions there,
-with a copy of the rules on the agent. The plugin turns any remaining
-permission `ask` into `deny`.
+If you close the chat in the middle of a turn, the worker carries on in its
+own Bun process. The supervisor starts it with the same Bun executable
+(`process.execPath`) and environment, sets `detached: true`, ignores its
+stdio and calls `unref()`. When you reconnect, the supervisor finds the
+worker and its saved replies in the task directory. You can still read
+those replies after the worker exits, though a new assignment then needs
+a new worker.
 
-The SDK runs in the child process without opening an HTTP listener, although
-it can use the network to reach providers. The runners and model discovery
-share `$HOME/.local/share/opencode/opencode.db`, with panel control files
-stored separately.
+For an inline member, the worker registers a hidden OpenCode agent named
+`<name>--<task_id>`, which lets two panels use the same display name.
+It opens a session in the requested workdir with the pinned model and
+resolved permissions, and mirrors the rules on the agent. For a saved
+profile, the worker looks up the agent in that workdir and opens the
+session under its existing ID. A model passed in the call takes precedence
+over the one in the file. If either the agent or its model is missing,
+the worker records the startup error in `last_error`. In both cases the
+permission hook denies any request that still needs an answer.
 
-A detached runner can stay up across an MCP restart, and the new supervisor
-finds its tasks by reading the same files. You can still read saved results
-from a runner that has since stopped. Start a new member when you need to
-send more work after that.
+Workers and model discovery embed the SDK directly, so they can reach a
+provider without opening a local HTTP listener. Each reports the version
+from the installed `@opencode/sdk/package.json`. They share OpenCode's
+account database at `$HOME/.local/share/opencode/opencode.db`, while the
+supervisor keeps its own records in the directories below.
 
 ## On-disk layout
+
+Workflows have a detached driver and a separate directory under
+`~/.opencodev2-mcp/workflows/`. See [workflow state and recovery](workflows.md#reading-state).
 
 ```text
 ~/.opencodev2-mcp/
@@ -67,7 +75,11 @@ Protect the directory and redact sensitive content before sharing it.
 | `packet.md` | Member's initial prompt: its packet override or the shared packet, as unparsed text. |
 | `panels/<panel_id>.json` | `panel_id`, `spawned_at`, shared `packet`, original default `workdir`, timers, `status`, `complete`, `members`, and optional `error`. |
 
-A manifest member records `task_id`, `panel_id`, `name`, `out_dir`, `model`,
+For a named run, `agent.json` holds `name`, `profile`, and an optional model
+override. The manifest and metadata record the profile ID. The runner writes
+the selected model to its status after lookup.
+
+A manifest member records `task_id`, `panel_id`, `name`, `out_dir`, requested `model` if supplied,
 expanded `workdir`, `spawn_state`, and `pid` when known. Manifest state is
 `spawning`, `complete`, or `partial`. Each member's spawn state is `pending`,
 `starting`, `started`, or `failed`. The manifest reaches `complete` when
@@ -132,7 +144,7 @@ SDK leaves them out.
 
 | `kind` | Additional fields / purpose |
 | --- | --- |
-| `host_started`, `host_closed` | Start includes `workdir` and `agent`. The runner logs close after attempting it, even if it throws. |
+| `host_started`, `host_closed` | Start includes `workdir`, `agent`, and the installed `sdk_version`. The runner logs close after attempting it, even if it throws. |
 | `session_created` | `sessionID`, session `model`. |
 | `prompt` | `turn`, `text` truncated to 4,000 characters. Full prompts remain in their input files. |
 | `assistant` | `turn`, message `id`, `finish`, `tokens`, `cost`, `attempt` (total capture attempts minus one). Text is captured in `result.md`. |
@@ -151,22 +163,24 @@ SDK leaves them out.
 
 ## Runner lifecycle
 
-The usual sequence is `booting -> ready -> running -> idle`. In `ready`,
-the session has started and the first turn is still ahead. A follow-up can
-return a member in `idle` or recoverable `error` to `running` in the same session.
+A new runner goes through `booting -> ready -> running -> idle`. Once it
+reaches `ready` it has an OpenCode session, and `running` means it has
+started a turn. A new prompt takes an idle worker back to `running` in the
+same session. It can also recover from an `error` this way if `live` and
+`resumable` are true.
 
-Prompt rejection, wait failure, stall, failed engine outcome, or capture failure
-can produce `error`. A still-live runner waits for another prompt until linger
-expires. A bootstrap or fatal error exits the runner. Check `live` and
-`resumable` to see what you can still send. Between turns the runner checks
-its inbox every 500 ms. It looks for queued prompts before checking the
-linger timer. With an empty inbox and expired timer, it writes `exited`.
+If a prompt is rejected, a wait stalls or fails, the engine reports a
+failed turn, or output capture fails, look for `error` in the snapshot.
+A live worker checks its inbox every 500 ms between turns, picking up a
+queued prompt before checking the linger timer. With an empty inbox and
+an expired timer, it records `exited`. A fatal startup error ends the process.
 
-`--out-dir` is required for direct runner invocation. Missing/unresolvable output
-paths report on stderr and exit with code 2. Once an output path is resolved,
-bootstrap errors attempt to persist `error` status and a fatal event, then exit
-with code 1. SDK imports happen inside the caught runtime path. Normal cancellation
-and linger expiry exit with code 0. Startup has no general timeout.
+If you're running the worker directly, give it `--out-dir`. With a missing
+or unresolvable output path it reports the error on stderr and exits with
+code 2. Once it has an output path, it can record a startup failure as
+`error` with a fatal event before exiting with code 1. This also covers
+SDK import failures. Normal cancellation and linger expiry exit with code
+0, and startup has no general timeout.
 
 ## Multi-process-safe follow-ups
 
@@ -179,51 +193,49 @@ and linger expiry exit with code 0. Startup has no general timeout.
    `EEXIST`, rescan and retry, up to 128 attempts.
 4. Remove the temporary name in a `finally` block.
 
-Hard links prevent a second supervisor from replacing an existing prompt. The
-local filesystem must support them. A test checks complete publication and
-collision handling. The server skips hidden temporary files when allocating
-numbers. Leave consumed inbox files in place. The runner advances its in-memory
-counter, and the next publication still depends on the existing numbers.
+The hard link publishes the whole prompt at once and leaves any prompt
+already at that number in place. Use a local filesystem that supports hard
+links and leave the consumed files in the inbox. The publisher skips
+hidden temporary names when looking for a free number, and the reader
+keeps its place with an in-memory counter.
 
-Sends require a live runner in a state other than `exited` or `cancelled`.
-A runner can still exit after the liveness check. A queued reply means the
-file was published. Check the next turn for delivery, and check each
-member after a partial broadcast before retrying.
+A send can succeed as long as the PID is live and the status is neither
+`exited` nor `cancelled`. The worker can exit between that check and its
+next turn, so look for the reply under the next turn heading before
+assuming it read the prompt. If a broadcast stops partway through, check
+which members already have a prompt before you retry.
 
 ## Watchdog and event classification
 
-After submitting a prompt, the runner waits for session completion and checks
-roughly once a second for cancellation or `stall_secs` without progress. It
-interrupts the session when the stall timer runs out. The default is 300
-seconds. The runner begins checking the timer in the wait loop after SDK
-startup and prompt submission.
+After the SDK starts and accepts a prompt, the runner checks roughly once
+a second for completion, cancellation, or a stall. The default stall
+window is 300 seconds, including the time the model spends thinking before
+its first event. If a particular model regularly takes longer, set
+`stall_secs` when you start its worker.
 
-Progress sources share one clock:
+Submitting a prompt starts the activity clock, and capturing a reply marks
+progress as well. During a turn, the event subscription follows the main
+session and children announced by `session.created` with a tracked
+`parentID`. Tool calls, text, and permission events from those sessions
+advance the same clock. Connection events such as `server.connected`,
+`rpc.*` messages, SSE keepalives, events without a session ID and events
+from unrelated sessions leave the clock alone.
 
-- Prompt submission starts the clock, and successful capture also marks activity.
-- The event subscription tracks the main session and children announced by
-  `session.created` with a tracked `parentID`. Events for tracked sessions count
-  while a turn is active, including tool, text, and permission events.
-- `server.connected` records connectivity only. `rpc.*`, events without a
-  session ID, unrelated sessions, and SSE keepalives are not turn progress.
-- Every fifth wait-loop tick, a bounded, non-blocking message-list probe checks
-  for new IDs or larger JSON representations. The wait loop does not await it.
-  One probe can hold the guard at a time. Its 15-second timeout releases the
-  guard so another probe can start, even if the underlying SDK request is
-  still in flight.
-  Capture and interrupt calls use the same timeout helper.
+Every fifth tick a separate message-list probe checks for new IDs or
+larger serialized messages. Only one probe holds the guard at a time, and
+the wait loop can still check for a stall while it runs. A 15-second
+timeout releases the guard even if the underlying SDK call is still in
+flight. The subscription is opened once. If it ends or fails, the runner
+records what happened and continues with the probe. Heartbeat writes keep
+the status timestamp current between checks.
 
-The runner subscribes to the event stream once. If it fails or ends, the
-runner logs it and relies on the message probe.
-Permission evaluations cannot normally end in `ask`: the session ruleset
-resolves every check and the evaluation hook denies any residual ask before a
-request is created. If a request ever does pend (for example after a hook
-registration failure), asks/replies are still tracked for diagnostics. A
-stall writes `error` with `stalled: no events for Ns`, optionally naming pending
-permission actions, and leaves the runner available for follow-ups.
-
-Heartbeats leave the progress clock alone, so a model that takes a while to
-send its first event may need a longer `stall_secs` window.
+The session rules and the permission hook normally resolve a request
+before anyone needs to answer it. If an approval remains pending, for
+example after a hook registration failure, the runner tracks the request
+and any reply. At the stall deadline it interrupts the session, writes
+`error` with `stalled: no events for Ns` and includes pending permission
+actions if known. A live worker can then take a follow-up. Capture and
+interrupt calls also have their own timeouts.
 
 ## Turn capture
 
@@ -317,13 +329,22 @@ bun test
 bunx tsc --noEmit
 ```
 
-`contracts.test.ts` and `runner.test.ts` cover helpers plus isolated filesystem
-behavior. Runner imports are guarded so tests do not start an engine or make
-model calls.
+The unit tests exercise the shared helpers, filesystem operations and
+workflow driver. One test starts an in-memory SDK host to check the version
+it reports. You can run the suite without a provider account. To check the
+parts that depend on the MCP connection or a live model, use the following
+scripts.
 
 - `bun check-structured.ts` starts the supervisor over stdio and calls
   `panel_list` against your local store. It prints the text and a summary
   of `structuredContent`.
+- `bun test-agent.ts <providerID> <modelID>` checks a project Markdown
+  agent, a follow-up in the same session, and an inline run. It uses a
+  temporary project and checks the reply from each turn.
+- `bun test-workflow.ts <providerID> <modelID>` starts a saved workflow,
+  reconnects the client, restarts the test driver at an input gate, and
+  checks that the second model receives the first model's report and the
+  answer supplied at the gate.
 - `bun test-mcp.ts` starts two live members, polls, reads results, sends a
   follow-up, cancels the second member, previews cleanup, and lists models.
   It uses fixed Bedrock model IDs, the `/tmp` workdir, and your real panel

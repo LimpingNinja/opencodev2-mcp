@@ -2,23 +2,24 @@
 
 [README](../README.md) | [Configuration](configuration.md) | [Internals](internals.md)
 
-[index.ts](../index.ts) registers these 12 tools. Your host may add the server
-name to the tool names. In the shapes below, `?` marks an optional field.
-IDs and prompt text are strings.
+If you're calling the MCP from a host, use the tool names it shows for
+this server. Some hosts include the server name in each tool ID. The
+argument tables below use `?` for optional fields, and all IDs and prompts
+are strings. The [workflow reference](workflows.md#tools) covers the tools
+that operate on a whole ruleset.
 
 ## Reading responses
 
-Tools put the text your host can display in `content[].text` and the data
-your client can read field by field in `structuredContent`. The reply shapes
-below describe the latter.
+Check `isError` first, keeping any IDs and other details that came back
+with a failed call. A panel can start some of its members before it runs
+into trouble. You'll want their IDs to see who's already working before
+you try the call again.
 
-Check `isError` first and read any details the tool returned, especially
-after a partial spawn or an unconfirmed cancellation. When `panel_result`
-succeeds, check the member's status as well, since the saved turn might
-have failed.
-
-Save the IDs the server returns. Use `panel_id` for the group and `task_id`
-for a single member.
+The tables describe `structuredContent`, which you can read field by field.
+Hosts that show text use `content[].text`. Keep the `panel_id` for the group
+and the `task_id` for each worker. A successful `panel_result` call means
+the server read the saved report, so check the member's status and the turn
+heading to see how the assignment itself went.
 
 ## Discover and start
 
@@ -33,6 +34,28 @@ list for 60 seconds, and you can try a turn to see whether your account can
 use the model. The `variants` array holds display names with an ID fallback.
 See [model selection](configuration.md#model-selection) before setting a
 runtime variant.
+
+### `spawn_agent`
+
+Pass `agent`, `packet`, and `workdir`. Use either form of `agent` below.
+
+| Agent | Fields |
+| --- | --- |
+| Saved OpenCode profile | `{ profile, name?, model? }`. Give the OpenCode ID, such as `team/reviewer`. The task name defaults to the last part of that ID. The optional model replaces the profile's model for this run. |
+| Inline | `{ name, model, system?, description?, permission_preset?, permissions? }`. These use the panel member field shapes. |
+
+The packet and workdir belong at the top level in both forms. The optional
+timers are non-negative seconds, with defaults of 3600 for `linger_secs` and
+300 for `stall_secs`. See [single agents](configuration.md#single-agents) for
+the file locations and permission rules.
+
+On success, read `{ task_id, panel_id, name, pid, out_dir, manifest_path }`.
+The direct `task_id` works with `panel_status`, `panel_result`, `panel_send`,
+and `panel_cancel`. The `panel_id` groups this run for lookup and cleanup.
+If launch fails after the manifest was written, check `isError` and the
+assigned IDs before retrying. The PID is absent if the process never started.
+Profile lookup happens in the worker. A missing profile or model shows up
+in `panel_status.last_error` at turn 0.
 
 ### `spawn_panel`
 
@@ -65,24 +88,23 @@ use that annotation for approvals.
 
 ### Task status
 
-`TaskInfo` always has `task_id`, `out_dir`, and four booleans: `live`, `stale`,
-`terminal`, and `resumable`. It also includes these fields when available.
+Every `TaskInfo` gives you a `task_id`, an `out_dir`, and the four flags
+`live`, `stale`, `terminal` and `resumable`. You may see a new worker in
+the list before it has written its first status. At `ready` the OpenCode
+session exists and the first prompt is about to run.
 
-- Metadata fields are `panel_id`, `name`, `model`, `workdir`, `pid`, and
-  `spawned_at`.
-- Runner fields are `session_id`, `status`, `turn`, `updated_at`,
-  `last_activity_at`, and `last_error`.
-- Live members in `ready`, `idle`, or `error` have `linger_expires_at`.
+| Where to look | Fields you may see |
+| --- | --- |
+| Launch details | `panel_id`, `name`, `model`, `workdir`, `pid` and `spawned_at`. A named run also has `profile`, and the worker reports its model once it resolves the profile. |
+| Latest turn | `session_id`, `status`, `turn`, `updated_at`, `last_activity_at` and `last_error`. |
+| Time left for a follow-up | `linger_expires_at` on a live worker in `ready`, `idle` or `error`. |
 
-Early or failed starts may have no runner snapshot. A dead member is terminal
-even if its last snapshot says `running`. A member in `ready` has a session
-and is about to start its first turn. See
-[runner status](internals.md#runner-status) for the exact rules.
-
-`panel_list` scans task directories. It returns `tasks: []` when nothing
-matches, including for an unknown but valid `panel_id`. `panel_overview` and
-`panel_results` return an error if the panel has no discoverable members.
-A task-specific tool returns an error for an unknown task.
+A dead worker is terminal even if its last saved status says `running`.
+When looking up a panel, `panel_list` returns `tasks: []` if no directories
+match a valid ID. Both `panel_overview` and `panel_results` report an error
+for a panel with no discoverable members, as do the single-task tools for
+an unknown task. The [runner status reference](internals.md#runner-status)
+gives the rules behind the flags.
 
 ### Member results
 
@@ -148,8 +170,10 @@ for any target. See the
 The response is `{ dry_run, deleted: string[], skipped: [{ panel_id, reason }] }`.
 In a dry run, `deleted` lists the panels the server would remove.
 
-Every discoverable member must be stopped, terminal, and old enough, with
-a known timestamp. Cleanup skips unfinished spawns. It removes task
-directories and manifests. Workdirs and OpenCode sessions stay on disk.
-Check the dry run before setting `dry_run: false`. See
-[cleanup eligibility](internals.md#cleanup-eligibility).
+Preview cleanup with `dry_run: true` and check the panel IDs in `deleted`.
+For a panel to qualify, every discoverable member must be stopped and
+terminal, with a known timestamp old enough to meet the cutoff. The
+supervisor also skips unfinished spawns. When you set `dry_run: false`,
+it removes the eligible task directories and panel manifests, leaving
+the project workdirs and OpenCode sessions on disk.
+[Cleanup eligibility](internals.md#cleanup-eligibility)

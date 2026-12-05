@@ -1,0 +1,10 @@
+interface:
+  display_name: "OpenCode Agent"
+  short_description: "Run a saved or one-off OpenCode agent"
+  default_prompt: "Use $opencode-agent to run my saved OpenCode reviewer on this change."
+dependencies:
+  tools:
+    - type: "mcp"
+      value: "opencodev2-panel"
+      description: "Local OpenCode v2 supervisor"
+      transport: "stdio"

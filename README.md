@@ -1,99 +1,129 @@
 # opencodev2-mcp
 
-This is an MCP server for running OpenCode v2 workers from a client such as
-Codex. If you'd like two models to review the same patch, give them the same
-files and prompt, then read their replies in the client you started from. You
-can also give each member a different part of a job.
-
-Your MCP client talks to the local supervisor over stdio, and the supervisor
-starts each worker in its own Bun process with `@opencode/sdk` embedded.
+If you already use OpenCode to review a patch, you can ask the same model
+to look at your checkout from a Codex, Devin, or Claude Code chat. The
+worker gets its own OpenCode session on your machine, and you get its reply
+in the chat where you asked the question. If it finds a test that misses a
+case, you can ask it to trace that case while you read the test yourself.
 
 ## Quickstart
 
-You need [Bun](https://bun.sh) and provider access set up in OpenCode v2.
-The runners and model discovery use OpenCode's local database. See
-[credentials and configuration](docs/configuration.md#credentials).
+You'll need [Bun](https://bun.sh) and a model you can already use in
+OpenCode v2. To install the server's dependencies, open a terminal in
+this checkout and run the following command.
 
-1. From your checkout, install the dependencies.
+```sh
+bun install
+```
 
-   ```sh
-   bun install
-   ```
+In Codex, register the server with the full path to your copy of `index.ts`.
+On Windows, the [PowerShell setup](docs/configuration.md#codex) also sets
+`HOME` so the worker can find the account you use in OpenCode.
 
-2. If you're using Codex, register the server with the absolute path to your
-   checkout. The [Codex setup](docs/configuration.md#codex) has the Windows
-   command and instructions for installing the skill.
+```sh
+codex mcp add opencodev2-panel -- bun /absolute/path/to/opencodev2-mcp/index.ts
+```
 
-   ```sh
-   codex mcp add opencodev2-panel -- bun /absolute/path/to/opencodev2-mcp/index.ts
-   ```
+For a host that reads `mcpServers`, add the following entry to its existing
+configuration, substituting the path to your checkout. If a desktop app
+can't find Bun on `PATH`, give it the full path to the executable as well.
+OpenCode v2 has its own [registration format](docs/configuration.md#mcp-host-registration).
 
-   For a host that uses `mcpServers`, add this entry to its configuration.
+```json
+{
+  "mcpServers": {
+    "opencodev2-panel": {
+      "command": "bun",
+      "args": ["/absolute/path/to/opencodev2-mcp/index.ts"]
+    }
+  }
+}
+```
 
-   ```json
-   {
-     "mcpServers": {
-       "opencodev2-panel": {
-         "command": "bun",
-         "args": ["/absolute/path/to/opencodev2-mcp/index.ts"]
-       }
-     }
-   }
-   ```
+Open a fresh chat and ask for `panel_list`. On a new installation you'll
+see an empty `tasks` array. From there, `panel_models` shows the provider
+and model IDs you can use for your first call. If an account you expected
+to see is missing, check [where the worker looks for it](docs/configuration.md#credentials).
 
-   Use the absolute path to Bun if the host can't find it on `PATH`. OpenCode
-   v2 uses [a different configuration format](docs/configuration.md#mcp-host-registration).
+## Running one agent
 
-3. Open a new session in your host and call `panel_list`. If this is your
-   first run, an empty task list is what you should see. You can then call
-   `panel_models` to see which model IDs OpenCode knows about.
+Suppose you've changed the retry logic in a queue and would like your usual
+reviewer to look it over. If the reviewer lives in
+`.opencode/agents/reviewer.md`, give `spawn_agent` its name, the project
+directory, and the question you'd ask someone sitting at the same checkout.
+
+```json
+{
+  "agent": { "profile": "reviewer" },
+  "workdir": "/absolute/path/to/project",
+  "packet": "Look at the retry loop in src/queue.ts. Can it submit the same item twice?"
+}
+```
+
+Keep the `task_id` from the reply. When `panel_status` shows `idle` at
+turn 1, `panel_result` will have a `## Turn 1` section where you can read
+what the reviewer found. If it points out a path you'd like it to trace,
+send your question to that same task with `panel_send`. By default the
+worker waits an hour after a turn, so you have time to read the code yourself.
+
+A saved profile can supply the model, role, and permissions. For a one-off
+review you can put those settings in the call, or pass `agent.model` to try a
+different model with a familiar profile. Both forms are in the
+[single-agent guide](docs/configuration.md#single-agents).
 
 ## How panels work
 
-A panel has a shared `panel_id`, while each member has a `task_id`, its own
-OpenCode session, and a pinned model. You can give each member its own system
-prompt, permissions, packet, or working directory if the job calls for it.
+For a second opinion on the queue, give two reviewers the same patch, or ask
+one to trace the retry loop while the other checks what the tests cover.
+You can find both reviewers by their shared `panel_id`, while each has its
+own task ID, model, OpenCode session, and inbox. Your client talks to the
+supervisor over one stdio connection, and the supervisor starts a separate
+Bun process for each worker.
 
-The supervisor starts detached runners and keeps prompts, statuses, results,
-and manifests under `~/.opencodev2-mcp/`. If you restart the MCP server, use
-`panel_list` to find the runners again. You can still read saved results after a
-runner exits, though you'll need to spawn a new member to send it more work.
-
-When a runner goes `idle` after a turn, it waits up to `linger_secs` for another
-prompt. If you leave the timer at its default, you have an hour to follow up.
+Read-only reviewers can work from the same checkout. If two members will
+edit files, prepare a checkout or worktree for each writer before starting
+the panel. The supervisor can create an empty directory at the path you give
+it, so make sure the project files you want each writer to see are there.
 
 ## Using a panel
 
-1. Start with `panel_models` and copy the `providerID` and `id` for each model
-   you want to run. If you're trying a model for the first time, a small
-   one-turn job will tell you whether your account can use it.
-2. Write the packet in plain text, with the goal, the files to read, and any
-   limits on the work. Tell the member what to return and how to check that
-   it's done.
-3. Call `spawn_panel` with the packet, an absolute `workdir`, and a `members`
-   array. Each member needs a name and `model: { providerID, id }`, and you can
-   use `system` to give it a role or set its `packet` to give it a different
-   assignment. The [spawn example](docs/configuration.md#spawning-members) shows
-   the whole call.
-4. Poll `panel_overview` after spawning. At `idle` with `turn >= 1`, look in
-   `panel_results` for the reply under `## Turn 1`. If a member exits early or
-   reports `error`, check `last_error` and whether it's still live. When you
-   have the replies, check anything important against the files or tests.
-5. If you have a follow-up, check `resumable` and `linger_expires_at` before
-   sending it, and keep the current turn number handy so you know which reply
-   to look for next. You can request a stop with `panel_cancel_panel`.
+Pick each member's `providerID` and `id` from `panel_models`, then call
+`spawn_panel` with an absolute `workdir`, a shared `packet`, and a `members`
+array. Give each member a name and a `model`. The packet is the assignment
+it will read, so include the files to inspect, the limits on edits, and what
+you'd like back. A member's `system` sets its role, while its own `packet`
+can replace the shared assignment. The [panel example](docs/configuration.md#spawning-members)
+shows where those fields go.
 
-Read-only members can share a checkout. If two members will be editing files,
-give them separate checkouts or worktrees before spawning them. The supervisor
-can make the directories, but you'll need to put the project files there.
+Use `panel_overview` to see how the reviewers are doing. As each one reaches
+`idle` at turn 1, you can read its reply in `panel_results` under `## Turn 1`.
+If a member reports `error` or exits early, look at `last_error` and the
+saved turn before deciding whether to try again. A slow first reply counts
+toward the default 300-second `stall_secs` allowance. You can give a model
+more time at launch. If you see `stale`, check back with `panel_overview` for the runner's
+own timeout or completed turn.
 
-If a model takes a while to say anything, give it a longer `stall_secs` when
-you spawn it. The runner's default is 300 seconds without observed progress,
-including the time before the first event. If `panel_overview` shows `stale`,
-keep watching for the runner's own timeout result.
+If you come back in a new chat, `panel_list` will find the tasks again.
+The supervisor saves the manifest, prompts, status, and replies under
+`~/.opencodev2-mcp/`, where the results remain available after the runners
+exit. For a follow-up, check `resumable` and `linger_expires_at` on the
+member you want, note its current turn, and queue your question through
+the MCP. Several supervisors can do this at the same time without replacing
+one another's prompts. To stop the whole group, use `panel_cancel_panel`.
 
-Use the MCP tools to queue follow-ups, even if you have more than one
-supervisor running. Their inbox writes leave each other's prompts in place.
+## Running a workflow
+
+When one job depends on how another turns out, put the steps in
+`.opencode/workflows/<name>.json`. A reviewer can send a draft back to the
+writer, leave a question for you, or wait until several workers have
+finished before reading their reports. The server keeps track of whose turn
+it is while your chat is closed.
+
+Check the file with `workflow_validate`, then give `workflow_start` the
+assignment. Keep the `workflow_id` it returns so you can come back with
+`workflow_status` and read a finished step with `workflow_result`. The
+[workflow guide](docs/workflows.md) starts with a handoff you can try
+without making a model call.
 
 ## Tools
 
@@ -102,7 +132,9 @@ See the [tool reference](docs/tools.md) for arguments and response fields.
 | If you want to | Use |
 | --- | --- |
 | See available models | `panel_models` lists deduplicated models and caches the list for 60 seconds. |
-| Start a run | `spawn_panel` returns the member IDs, `panel_id`, and `manifest_path`. |
+| Start one agent | `spawn_agent` takes a saved profile or inline definition and returns `task_id` directly. |
+| Start a panel | `spawn_panel` returns the member IDs, `panel_id`, and `manifest_path`. |
+| Run or inspect a workflow | `workflow_start` returns a run ID. `workflow_status` shows the current step, visits, selected routes, worker IDs, and pending questions. See the [workflow tools](docs/workflows.md#tools). |
 | Find a run again | `panel_list` accepts an optional `panel_id` filter. |
 | Check progress | `panel_status` for one task or `panel_overview` for the panel. |
 | Read the saved replies | `panel_result` for one task or `panel_results` for the panel. Both include earlier turns. |
@@ -112,45 +144,46 @@ See the [tool reference](docs/tools.md) for arguments and response fields.
 
 ## Permissions
 
-A member's `permission_preset` sets the starting rules.
+For a review, the `readonly` preset gives the worker `read`, `glob`, and
+`grep`. The default `editor` preset also permits `edit`, `shell`, `webfetch`,
+and `websearch`, and explicitly denies `external_directory` and `subagent`.
+If you choose `full`, the worker starts with every action allowed. A saved
+agent takes its starting permissions from its OpenCode profile, including
+the defaults for anything you left open in the file.
 
-- `readonly` allows `read`, `glob`, and `grep`.
-- `editor`, the default, also allows `edit`, `shell`, `webfetch`, and
-  `websearch`, with explicit denies for `external_directory` and `subagent`.
-- `full` starts by allowing every action and still applies the baseline file
-  rules and the deny for `question`.
-
-The supervisor assembles the rules in this order.
+For inline agents and panel members the supervisor assembles the rules in
+the order shown below.
 
 ```text
 permission_preset -> custom permissions -> BASELINE_DENY -> question deny
 ```
 
-OpenCode uses the last matching rule. The runner applies the member's rules
-at session creation, after agent and config rules. Child sessions inherit the
-member's rules. OpenCode still loads providers, MCP servers, skills, and other
-settings discovered in the workdir and its ancestors.
+OpenCode takes the last matching rule. The runner applies the finished set
+to the session after loading the agent and project configuration, and child
+sessions inherit those rules. You can supply custom `allow` and `deny`
+entries for individual tools. The worker denies any request still waiting
+for approval, and the standard `readonly` and `editor` presets hide tools
+denied for every resource.
 
-Custom permissions accept `allow` and `deny`. The runner denies requests that
-would otherwise pause for approval. With the standard `readonly` and `editor`
-presets, OpenCode hides tools denied across all resources. See
-[permission details](docs/configuration.md#permissions) for the exact baseline
-globs, matching rules, and how to grant specific actions.
-
-The runner has no filesystem sandbox, so keep secrets out of the working copy.
-The baseline globs cover accidental `read` and `edit` calls, and files may
-still be reachable through search results, an allowed shell, or symlinks.
+Keep secrets out of the working copy. The baseline patterns catch common
+key and credential files on direct reads and edits, while search results,
+an allowed shell, or a symlink can still expose their contents. The
+[configuration guide](docs/configuration.md#permissions) gives the exact
+patterns and shows how file paths are matched.
 
 ## Examples and further reading
 
-- Example skills for [Codex](example_skills/codex/opencode-panel/SKILL.md),
-  [Devin](example_skills/devin/opencode-panel/SKILL.md), and
-  [Muse](example_skills/muse/opencode-panel/SKILL.md).
-- [Configuration](docs/configuration.md) covers credentials, packets, working
-  directories, and permissions.
-- [Tool reference](docs/tools.md) lists all 12 tools and their response fields.
-- [Internals](docs/internals.md) covers state files, runner lifecycle,
-  cancellation, cleanup, and tests.
+The example skills cover [one agent](example_skills/codex/opencode-agent/SKILL.md),
+[a panel](example_skills/codex/opencode-panel/SKILL.md), and
+[a workflow](example_skills/codex/opencode-workflow/SKILL.md) in Codex.
+You'll find the same three jobs written for [Devin](example_skills/devin/)
+and [Muse](example_skills/muse/) in their own directories.
+
+If you're setting up a host, start with [configuration](docs/configuration.md).
+When you need the fields a call accepts or returns, use the
+[tool reference](docs/tools.md). For a run you're trying to recover, the
+[internals guide](docs/internals.md) shows which files to inspect and what
+the supervisor does when a worker stops.
 
 ## Development
 
@@ -165,4 +198,4 @@ for the stdio smoke tests.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+The project is available under the [MIT license](LICENSE).

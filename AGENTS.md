@@ -2,39 +2,34 @@
 
 ## Runtime
 
-Use Bun throughout the repo.
-
-- Run scripts with `bun <file>` and tests with `bun test`.
-- Use `bun install` for dependencies and `bunx <pkg> <cmd>` for one-off tools.
-
-Keep Node.js, `ts-node`, Jest, Vitest, npm, Yarn, pnpm, and `npx` out of this
-workflow. Install dependencies before running the tests or typecheck.
-
-Bun loads `.env` on its own, so leave dotenv out of the dependency list.
+Use Bun throughout this repository. From the checkout, run `bun install`
+before the tests or typecheck, `bun <file>` for scripts, and `bunx <pkg> <cmd>`
+for one-off tools. Bun already reads `.env`. Keep Node.js, `ts-node`, Jest,
+Vitest, npm, Yarn, pnpm, `npx`, and dotenv out of the project workflow.
 
 ## Layout
 
-- `index.ts` runs the stdio MCP supervisor, registers 12 tools, and starts
-  detached runners.
-- `runner.ts` runs one member in an embedded `@opencode/sdk` host.
-- `contracts.ts` holds shared helpers with no I/O.
-- `models-list.ts` lists models in a short-lived child process.
-- `contracts.test.ts` and `runner.test.ts` cover helpers and isolated filesystem
-  behavior.
-- `test-mcp.ts` runs an end-to-end check over MCP stdio.
-- `check-structured.ts` shows the text and structured parts of a read-only reply.
-- `docs/` contains the technical reference.
-- `example_skills/` contains examples for Codex, Devin, and Muse.
+Start with `index.ts` if you're working on a tool call. It runs the stdio
+supervisor, registers tools and starts detached workers. Each `runner.ts`
+process handles one member, while `models-list.ts` opens a short-lived
+host for discovery. Both use `sdk-host.ts` to start the installed OpenCode
+SDK. Shared helpers that do no I/O belong in `contracts.ts`.
+
+For a workflow, follow the rules from `workflow-rules.ts` into
+`workflow-engine.ts`, which runs the steps. The driver saves snapshots and
+control records through `workflow-store.ts`, and `workflow-tools.ts`
+exposes the eight workflow operations over MCP.
+
+The technical reference lives in `docs/`. The host instructions in
+`example_skills/` include copies for Codex, Devin, and Muse.
 
 ## Conventions
 
-- Keep `contracts.ts` free of I/O so its helpers stay easy to test.
-- Keep persistent state under `~/.opencodev2-mcp/`. Write state to a temporary
-  file and rename it into place.
-- Validate member names, task IDs, and panel IDs as single path components
-  before joining them into filesystem paths.
-- When status fields or tool outputs change, update the header docs in
-  `runner.ts` and the tool reference in `README.md`.
+Keep persistent state under `~/.opencodev2-mcp/`, writing each state update
+to a temporary file before renaming it into place. Validate member names,
+task IDs and panel IDs as single path components before joining them to a
+filesystem path. When a status field or tool reply changes, update the
+header in `runner.ts` and the tool reference linked from `README.md`.
 
 ## Verification
 
@@ -44,5 +39,13 @@ bunx tsc --noEmit
 bun test-mcp.ts
 ```
 
-Run the first two before calling the work done. If you're running the third,
-have provider access ready for the members it starts over MCP stdio.
+Run the unit tests and typecheck before calling a change done.
+`contracts.test.ts` and `runner.test.ts` cover the shared helpers and
+isolated filesystem behavior, while `workflow.test.ts` exercises rules,
+handoffs, control and recovery. The third command makes live calls over
+MCP stdio and needs provider access for the members it starts.
+
+To choose the model yourself, `test-agent.ts` exercises saved and inline
+agents, and `test-workflow.ts` follows a complete workflow over stdio.
+For a read-only look at the text and structured parts of a reply, run
+`bun check-structured.ts`.
