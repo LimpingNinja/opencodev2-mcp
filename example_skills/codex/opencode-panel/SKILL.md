@@ -5,10 +5,10 @@ description: Run or supervise an OpenCode v2 panel from Codex when the user asks
 
 # OpenCode Panel
 
-When the user wants several OpenCode workers on the same job, give each
-member its model, role and checkout in a single `spawn_panel` call. The
-panel ID brings their replies back together, even if a different chat
-picks up the review later.
+When the user wants several OpenCode workers on the same job, choose a
+model for each reviewer and write what you want each one to look at.
+Start them together with `spawn_panel` and save the panel ID so you can
+look up all their replies if someone else picks up the review later.
 
 Codex also has native agents. Choose the qualified panel tools under
 `opencodev2-panel`, using Codex's approval flow if a tool asks for it.
@@ -63,29 +63,35 @@ to the appropriate read-only tool.
 
 ### Member settings
 
-`spawn_panel` requires a shared `packet`, an absolute `workdir`, and a
-nonempty `members` array. Use the project root for the shared `workdir`
-unless the user gives another path. Both workdir fields expand
-`{taskid}` (or `{task_id}`), `{panel_id}`, and `{name}`. Read-only members
-can share a checkout. Prepare a separate checkout or worktree for each
-concurrent writer. The server creates missing directories.
+Write the common assignment in `packet` and put at least one worker in
+`members`. For `workdir`, use the absolute path to the project root unless
+the user gives another directory. Read-only reviewers can share this
+checkout. If several workers will write files at once, prepare a checkout
+or worktree for each one. The supervisor creates missing directories and
+leaves it to you to put the project files there.
+
+In either the shared or the member's `workdir`, you can use `{taskid}`
+(or `{task_id}`), `{panel_id}` and `{name}`. The supervisor fills these
+in after it assigns the IDs.
 
 | Member field | Required | Value or default |
 | --- | --- | --- |
 | `name` | Yes | Unique within this panel. Use 1 to 128 ASCII letters, digits, dots, underscores, or hyphens. Start with a letter or digit. |
 | `model` | Yes | `{ providerID, id, variant? }`. Send the exact IDs. Omit `variant` unless the user asks for a known runtime variant ID. |
-| `system` | No | System prompt for the member's role and instructions. |
+| `system` | No | Write the instructions you want this worker to follow throughout the session. |
 | `description` | No | Display label. The server supplies one by default. |
-| `packet` | No | Replaces the shared packet in full. |
-| `workdir` | No | Absolute path that replaces the shared workdir. |
+| `packet` | No | To give this worker a separate assignment, write the whole assignment here. |
+| `workdir` | No | Full path to the checkout you want this worker to use. |
 | `permission_preset` | No | `readonly`, `editor` (server default), or `full`. Set it explicitly for each member. |
 | `permissions` | No | Array of `{ action, resource, effect }` rules. `effect` is `allow` or `deny`. |
 
-`linger_secs` and `stall_secs` are optional top-level numbers and apply to
-every member in the call. Use finite, non-negative values. Linger defaults
-to 3600 seconds after a turn. Use about 300 seconds for a one-off run.
-Stall defaults to 300 seconds without observed progress during a turn.
-Zero gives a zero-length window.
+At the top of the call you can set two timers for the whole panel. After
+each turn the workers normally wait up to 3600 seconds for a follow-up.
+Set `linger_secs` to about 300 for a one-off review, or to 0 to let workers
+exit as soon as their inbox is empty after a turn. During a turn the runner allows
+300 seconds without observed progress, including the wait for the first
+event. Adjust `stall_secs` for a slower model. Both timers accept finite,
+non-negative numbers, and zero means no time to wait.
 
 Put the provider and model IDs inside `model`. Leave discovery fields
 such as `family`, `variants`, and `aliases` out of the spawn payload.
@@ -115,36 +121,43 @@ use absolute paths such as `C:/work/project`.
 Choose a `permission_preset` for each member so the tool rules match
 what you've asked for in the packet.
 
-- `readonly` denies by default and allows `read`, `glob`, and `grep`. Use
-  it for a file review.
-- `editor` also allows `edit`, `shell`, `webfetch`, and `websearch`. It
-  explicitly denies `external_directory` and `subagent`. Use it for
-  authorized edits or command runs.
-- `full` allows by default. The baseline read/edit rules and the final
-  `question` deny still apply. Use a specific custom rule if the task
-  only needs one permission beyond its preset.
+For a file review, choose `readonly`. OpenCode then denies actions by
+default and allows the reviewer to open files with `read` and search
+with `glob` and `grep`. When the user asks for edits or commands, choose
+`editor` (the server default) to allow `edit`, `shell`, `webfetch` and
+`websearch` as well. OpenCode explicitly denies `external_directory` and
+`subagent` under `editor`.
+
+With `full`, OpenCode allows actions by default and still checks the
+baseline read and edit rules and the final deny for `question`. If the
+worker only needs one extra permission, you can grant it with a custom
+rule on the preset you're already using.
 
 ```text
 permission_preset -> custom permissions -> BASELINE_DENY -> question deny
 ```
 
-Custom rules can narrow or widen the preset. OpenCode picks the last
-matching rule, so the baseline and final question denies still win.
-The runner applies the resolved rules at session creation after agent
-and config rules. Children inherit the session policy. OpenCode still
-loads `opencode.json(c)` and `.opencode/opencode.json(c)` from the
-workdir and ancestors through the filesystem root. Those settings
-can supply providers, plugins, and tools. The member's session rules
-decide permission checks. Machine-level managed policy can deny more.
+You can allow or deny individual actions in `permissions`. When the
+runner opens a session, it adds the member's rules after the agent and
+configuration rules. OpenCode uses the last matching rule, including the
+baseline file restrictions and the final deny for `question`, and applies
+the same policy to child sessions.
+
+OpenCode also looks for `opencode.json(c)` and `.opencode/opencode.json(c)`
+in the workdir and its parents up to the filesystem root. You can define
+providers, plugins and tools there. OpenCode checks the member's session
+rules when a worker tries to use a tool, and a machine administrator can
+impose further restrictions through managed policy.
 
 The spawn schema accepts only `allow` and `deny`. The headless runner
 converts any remaining `ask` into an immediate deny and logs
-`permission_ask_denied` in `events.jsonl`. A saved “always allow”
-can resolve an ask before that hook. An explicit deny still wins.
+`permission_ask_denied` in `events.jsonl`. If someone saved an “always allow” decision during interactive use,
+OpenCode may already have answered the request before the hook runs.
+OpenCode still enforces an explicit deny.
 Follow-ups carry prompt text, so changing permissions takes a new member.
 
-The stock `readonly` and `editor` presets hide tools denied on every
-resource, including `todowrite`, `skill`, generated MCP actions such as
+With the standard `readonly` and `editor` presets, OpenCode hides tools
+it denies on every resource, including `todowrite`, `skill`, generated MCP actions such as
 `<server>_<tool>`, and Code Mode's `execute` and its tools. If the worker
 only needs to run the tests, you can grant that command with
 `{ "action": "shell", "resource": "bun test", "effect": "allow" }`.

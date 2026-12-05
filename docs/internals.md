@@ -30,10 +30,11 @@ For an inline member, the worker registers a hidden OpenCode agent named
 It opens a session in the requested workdir with the pinned model and
 resolved permissions, and mirrors the rules on the agent. For a saved
 profile, the worker looks up the agent in that workdir and opens the
-session under its existing ID. A model passed in the call takes precedence
-over the one in the file. If either the agent or its model is missing,
-the worker records the startup error in `last_error`. In both cases the
-permission hook denies any request that still needs an answer.
+session under its existing ID. If you supplied a model in the call, the
+worker uses it in place of the one saved in the profile. If either the
+agent or its model is missing, you can read the startup error in
+`last_error`. For both kinds of worker, the permission hook denies any
+request that would need an answer from you.
 
 Workers and model discovery embed the SDK directly, so they can reach a
 provider without opening a local HTTP listener. Each reports the version
@@ -86,18 +87,20 @@ expanded `workdir`, `spawn_state`, and `pid` when known. Manifest state is
 spawning finishes, and you can use the runner status to check model turns.
 Per-member packet overrides are in `packet.md`.
 
-The manifest is written with all assigned IDs before any member starts, then
-updated around each spawn. Preparation creates the task directory exclusively,
-writes metadata, makes the inbox/workdir, writes inputs, and launches the runner.
-Failures caught in this spawn loop return an MCP error with the panel identity,
-manifest path, and members that may still be running. Failures before the
-initial manifest is written may return only an error message.
+Before the supervisor starts the first worker, it writes a manifest with
+IDs for the whole panel. For each member it creates a new task directory,
+writes the metadata, prepares the inbox and workdir, writes the inputs,
+and launches the process. It updates the manifest around each launch. If
+any of those steps fail, the supervisor returns the panel ID, manifest
+path and any members it already started. An error before it writes the
+initial manifest may have only a message.
 
-Manifest and metadata updates use exclusive UUID temporary files followed by
-rename. If a PID reached the manifest but not `meta.json`, task reads can fall
-back to that manifest PID. A crash can leave `status: spawning` in the manifest.
-Ordinary panel listing scans task directories. Find members that never got a
-directory in the manifest.
+The supervisor writes updates to exclusive temporary files with UUIDs in
+their names and renames each into place. If a worker's PID made it into
+the manifest before the supervisor could update `meta.json`, it can still
+use the PID from the manifest. After a crash you may find `status: spawning`.
+Compare that manifest with `panel_list` when you need to account for every
+member, since the supervisor lists only tasks that have a directory.
 
 ### Runner status
 

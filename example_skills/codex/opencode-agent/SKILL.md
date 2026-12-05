@@ -17,7 +17,7 @@ with the job, relevant files, and what the user wants back.
 
 | Source | Contents of `agent` |
 | --- | --- |
-| Saved | `{ "profile": "team/reviewer" }`. Optional `name` sets the task label and `model` overrides the file for this run. The profile must supply a model if you omit the override. |
+| Saved | `{ "profile": "team/reviewer" }`. Give a `name` if you want a different task label. Include `model` if you want another model for this job or haven't named one in the file. |
 | Inline | Required `name` and `model`. Optional `system`, `description`, `permission_preset`, and `permissions`. |
 
 If the saved profile already pins the requested model, it is ready to run.
@@ -69,21 +69,26 @@ Start it with a call like this.
 }
 ```
 
-Saved runs use OpenCode's effective profile permissions, including defaults
-and project config. If the user wants a read-only role, start with a
-catch-all deny and allow the three read actions as shown above. Native
-`ask` rules become `deny` in order. A native model variant goes after
-`#` in the file's model string.
+Before running a saved reviewer, check the permissions you gave it and
+any it inherits from the project or the OpenCode defaults. For a
+read-only review, start with a catch-all deny and allow the three read
+actions in the example. The worker converts each native `ask` to `deny`
+in place. If you need a particular model variant, put its ID after `#`
+in the profile's model string.
 
 ### Use an inline agent
 
-For a one-off run, use `agent: { name, model, permission_preset }` and add
-the role in `system` if needed. Set `permission_preset` to `readonly` for
-a review. The default `editor` also permits edits, shell, and web tools.
-`full` starts by allowing every action. Custom `permissions` takes an
-ordered array of `{ action, resource, effect }` with `allow` or `deny`.
-These rules can widen a preset. In both forms the session applies the
-baseline secret read/edit denies and the question deny last.
+For a one-off review, give the agent a `name` and `model`, choose
+`readonly` for `permission_preset`, and write any instructions for the
+reviewer in `system`. With the default `editor` preset, OpenCode also
+allows edits, shell commands and web tools. With `full` it starts by
+allowing every action.
+
+You can allow or deny a particular action in `permissions` with an
+ordered array of `{ action, resource, effect }` rules. Use `allow` or
+`deny` for the effect. For both saved and inline agents, the worker adds
+the baseline secret read and edit restrictions and the deny for `question`
+at the end of the session rules.
 
 ## Collect the reply
 

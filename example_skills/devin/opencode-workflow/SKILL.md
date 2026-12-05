@@ -36,32 +36,31 @@ when you look up a visit or answer a question.
 | `workflow_answer` | `{ workflow_id, attempt, answer, outcome? }` | `{ workflow_id, attempt, accepted }`. |
 | `workflow_control` | `{ workflow_id, action }` | `{ workflow_id, requested }` for `pause`, `resume`, or `cancel`. Read status for the result. |
 
-`workdir` is an existing absolute directory. `ruleset` is a saved workflow
-name without its `.json` extension, or an inline version 1 rules object.
-`packet` is the original assignment given to every step. `stall_secs`
-defaults to 300 seconds without observed progress during an agent turn.
-It never shortens a human gate or a timed wait, which have their own
-rules below.
+Give the absolute path to an existing directory in `workdir`. For
+`ruleset`, use the saved name without `.json` or pass the version 1 rules
+as an object. Write the assignment you want everyone to see in `packet`.
+During an agent turn, the runner allows 300 seconds without progress by
+default. You can change that with `stall_secs`. The driver waits for human
+answers and timed steps separately.
 
 ## Ruleset guide
 
 Save a reusable ruleset as `.opencode/workflows/<name>.json` under the
 workdir you will pass to the server. A personal ruleset belongs in
 `~/.config/opencode/workflows/`, or under
-`$XDG_CONFIG_HOME/opencode/workflows/` when set. A project file wins when
-the names match. List what a workdir can see with
+`$XDG_CONFIG_HOME/opencode/workflows/` when set. If both files have the same name, the server uses the project copy. List what a workdir can see with
 `workflow_catalog` before choosing a name. The file
 name without `.json` must use 1 to 128 ASCII letters, digits, dots,
 underscores, or hyphens and start with a letter or digit.
 
 ### Shape
 
-A ruleset needs `version: 1`, a nonempty display `name`, and an ordered,
-nonempty `steps` array. The first step runs first unless `start` names
-another step. Unknown fields are rejected, so use only the fields listed
-here. Step IDs and outcome keys use 1 to 80 ASCII letters, digits, dots,
-hyphens, or underscores, starting with a letter or digit. Give each step
-a unique ID.
+Give the ruleset a nonempty `name`, set `version` to `1` and list at least
+one step in `steps`. The driver starts at the top of the list unless you
+give it another step ID in `start`. Give each step a unique ID. For IDs
+and outcome keys, use 1 to 80 ASCII letters, digits, dots, hyphens or
+underscores, beginning with a letter or digit. The server rejects fields
+outside the ones listed here.
 
 | Step type | Required fields besides `id` and `type` | Optional fields specific to this type |
 | --- | --- | --- |
@@ -126,7 +125,8 @@ For a verdict on the group, put an agent or input step after it.
 
 ### A first workflow
 
-This example works without a provider account. Save it as `handoff.json`.
+Try booking a maintenance window before you set up a model. Save the
+following as `handoff.json` in the project's workflow directory.
 
 ```json
 {
@@ -140,15 +140,18 @@ This example works without a provider account. Save it as `handoff.json`.
 }
 ```
 
-The first answer is passed to the second step. Read `waiting.attempt`
-from `workflow_status` for each answer. At the second step, send the
-answer text and one of the keys `booked` or `unavailable` in `outcome`.
+Start `handoff` with an assignment such as “Schedule the index rebuild.”
+When `workflow_status` shows the first question, answer with the agreed
+window and its `waiting.attempt` number. You'll see that date again when
+the driver asks whether you've booked it. Send the new `waiting.attempt`,
+your answer text, and either `booked` or `unavailable` in `outcome`.
 
 ### A bounded review loop
 
-Three saved OpenCode agents are called `writer`, `reader`, and `editor`.
-A reviewer can return a draft for another pass. After three drafts, the
-editor takes the open concern and makes the decision.
+Suppose the project has three saved agents, `writer`, `reader` and
+`editor`. The reader can send a draft back to the writer twice. If the
+third draft still needs work, the editor reads the draft and the last
+review and makes the final call.
 
 ```json
 {
@@ -175,7 +178,7 @@ If the third review asks for another draft, the driver goes straight to
 
 Begin with `workflow_catalog({ workdir })` to see which rules the project
 already has. Keep the user's role names, branch labels, budgets and stopping
-conditions. Declaration order handles an ordinary sequence. For a loop,
+conditions. For a simple sequence, list the steps in the order you want them to run. For a loop,
 set `max_visits` on each step you can revisit and give the team a destination
 for unfinished work in `on_exhausted`.
 

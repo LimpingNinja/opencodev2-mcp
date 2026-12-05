@@ -107,13 +107,13 @@ you want. The supervisor keeps the list for 60 seconds and refreshes it in
 a short-lived OpenCode host running in this repository's directory.
 
 If you use regional model IDs, look in `aliases` for the spelling you use
-with your provider. The catalog groups IDs after stripping `global.`,
-`us-gov.`, `us.`, `eu.`, `au.`, `jp.`, `in.`, `apac.`, or `ca.`.
-Within a group it prefers a `global.*` ID, followed by an unprefixed ID,
-a `us.*` ID, and finally another region. OpenCode supplies `family` for
-display, and `variants` lists distinct display names with an ID as the
-fallback. When you set `model.variant`, use the provider's runtime variant
-ID, which the worker passes on as supplied.
+with your provider. When the supervisor builds the catalog, it groups IDs
+after stripping `global.`, `us-gov.`, `us.`, `eu.`, `au.`, `jp.`, `in.`,
+`apac.` or `ca.`. For the group's `id` it chooses a `global.*` ID if one
+exists, then an unprefixed ID, a `us.*` ID, or one of the remaining regions.
+OpenCode supplies `family` for display. Under `variants` you'll find
+distinct display names, or IDs where names were unavailable. To request a
+specific variant, enter the provider's runtime variant ID in `model.variant`.
 
 ## Single agents
 
@@ -124,8 +124,10 @@ at the run's workdir and walking up its parent directories. You can also use
 an `agents` entry in `opencode.jsonc`. The runner asks OpenCode for the
 resolved profile, including the settings it merged from those locations.
 
-Here's a read-only reviewer. Save it as `.opencode/agents/team/reviewer.md`
-and replace the model placeholders with IDs from `panel_models`.
+To keep a read-only reviewer with the project, save the following file as
+`.opencode/agents/team/reviewer.md`, using the provider and model IDs you
+found with `panel_models`. Write its standing instructions below the
+closing `---` so you can give it a different assignment each time you call it.
 
 ```markdown
 ---
@@ -155,15 +157,16 @@ Call `spawn_agent` from your MCP host with the file's OpenCode ID.
 
 Use the file's path under `agents/` as its profile ID, dropping the `.md`
 extension. Each component follows the member-name rules. If you'd like a
-different task label, pass `name` alongside `profile`. The worker needs a
-model in either the file or the call, and the call takes precedence. In a
-profile, write `provider/model#variant`. In an MCP call, use
-`{ "providerID": "...", "id": "...", "variant": "..." }` and leave out
-`variant` when you're using the default.
+different task label, pass `name` alongside `profile`. You can name the
+model in either place. If you name it in both, the worker uses the one
+you passed with this call. In the profile, write `provider/model#variant`.
+In the call, use `{ "providerID": "...", "id": "...", "variant": "..." }`
+and leave out `variant` when you're using the default.
 
-The saved agent brings its system prompt, step limit and effective OpenCode
-permissions into the session. Check the profile before using it for a
-read-only review, since OpenCode's defaults may allow more than you intended.
+When the worker opens the session, OpenCode uses the system prompt, step
+limit and permissions you chose for that agent. Before asking a saved
+reviewer for a read-only review, check what you've allowed it to do and
+what you've left to the OpenCode defaults.
 The worker converts each `ask` rule to `deny` in place, then appends the
 secret read/edit rules and the question deny. The session and its children
 use the resulting permissions.
@@ -196,22 +199,37 @@ and [V1 migration notes](https://opencode.ai/docs/migrate-v1/#agents-and-modes).
 
 ## Spawning members
 
-Replace the placeholders in this `spawn_panel` example.
+Here is the two-reviewer call from the README. Put the full path to this
+checkout in `workdir`, then copy a `providerID` and `id` from `panel_models`
+into each reviewer's `model`. You can use the same model twice if you'd
+like to compare how it reads the code with how it reads the test.
 
 ```json
 {
-  "workdir": "/absolute/path/to/project",
-  "packet": "Read src/ and tests/ and review the code for correctness. For each finding, give the file and a concrete failure case. Finish with anything you could not verify.",
+  "workdir": "/absolute/path/to/opencodev2-mcp",
+  "packet": "Can two callers overwrite each other's follow-up? Name the function or test you checked and explain what happens to the first caller's text.",
   "members": [
     {
-      "name": "reviewer",
-      "model": { "providerID": "<providerID from panel_models>", "id": "<id from panel_models>" },
+      "name": "inbox",
+      "model": { "providerID": "<providerID>", "id": "<id>" },
       "permission_preset": "readonly",
-      "system": "Review for correctness. Check each finding against the source."
+      "system": "Trace what the supervisor does in index.ts when two callers pick the same follow-up number."
+    },
+    {
+      "name": "tests",
+      "model": { "providerID": "<providerID>", "id": "<id>" },
+      "permission_preset": "readonly",
+      "system": "Read the collision test in contracts.test.ts and explain how it checks both callers' text."
     }
   ]
 }
 ```
+
+As written, the supervisor sends both reviewers the question at the top
+of the call. To try a separate assignment, add `"packet": "Which follow-up
+number does the test try after the collision?"` inside the `tests` member.
+That reviewer will receive only the new question as its assignment and
+will keep the test-reading instructions you wrote in `system`.
 
 | Field | Meaning |
 | --- | --- |
@@ -221,27 +239,32 @@ Replace the placeholders in this `spawn_panel` example.
 | `stall_secs` | Seconds without observed progress during the turn wait. Defaults to `300`. |
 | `members[].name` | 1 to 128 ASCII letters, digits, dots, underscores, or hyphens. Start with a letter or digit. |
 | `members[].model` | Required `{ providerID, id, variant? }`. |
-| `members[].system` | Optional system prompt for the role. |
+| `members[].system` | Instructions you want this reviewer to follow throughout the session. |
 | `members[].description` | Optional agent description. The server generates one by default. |
-| `members[].packet` | Optional prompt that replaces the shared packet. |
-| `members[].workdir` | Optional directory that replaces the default workdir. |
+| `members[].packet` | Write a separate first assignment here if this member needs one. |
+| `members[].workdir` | Full path to a different checkout for this member. |
 | `members[].permission_preset` | `readonly`, `editor` (default), or `full`. See [Permissions](#permissions). |
 | `members[].permissions` | Optional `{ action, resource, effect }` rules after the preset. Use `allow` or `deny`. The baseline and question denies still come last. |
 
-Use finite, non-negative timers. Both timers apply to every member in the call.
-Zero gives a zero-length window. The spawn schema accepts negative values,
-which the runner rejects during bootstrap. Check `panel_overview` after spawn
-to see whether each launched process made it through startup.
+For a panel you plan to close after the first reply, you can set
+`linger_secs` to `0` so each worker can exit as soon as its inbox is
+empty after a turn. If the model takes a while to answer, allow for that
+in `stall_secs`, including the wait for the first sign of progress. Use finite,
+non-negative numbers for both timers. The supervisor passes them to every
+worker, and if you've entered a negative value the processes can start
+before the runners report the error in `panel_overview`.
 
-A packet is plain prompt text, so write it with the goal, exact paths, limits,
-what you'd like back, and a way to tell when the job is done. You can send it
-to one member or a whole panel. The [example skills](../README.md#examples-and-further-reading)
-show how each host fills in a packet before spawning.
+When you write the assignment in `packet`, tell the reviewer where to
+start, whether it may change anything, and what you'd like to see in
+the reply. Asking for the name of the test, for instance, gives you a
+place to start reading once the review comes back. You'll find packet
+templates in the [example skills](../README.md#examples-and-further-reading).
 
 ### Working directories
 
-Both shared and per-member workdirs expand `{taskid}` (or `{task_id}`),
-`{panel_id}`, and `{name}` once IDs are assigned.
+After the supervisor assigns IDs, it substitutes the member's details for
+`{taskid}` (or `{task_id}`), `{panel_id}`, and `{name}` wherever you used
+them in a shared or per-member workdir.
 
 ```text
 /absolute/scratch/panels/{panel_id}/{taskid}
@@ -266,28 +289,28 @@ The supervisor writes the rules in this order.
 permission_preset -> custom permissions -> BASELINE_DENY -> question deny
 ```
 
-The last matching rule wins. The runner sends the resolved rules to
-`sessions.create`, after all agent and config rules, and child sessions inherit
-them. The runner also mirrors the rules on the agent for listing tools and
-subagents.
+When OpenCode checks an action, it uses the last rule that matches the
+action and resource. The worker passes the member's rules to
+`sessions.create` after the agent and configuration rules, so children
+inherit them too. For an inline agent the worker also puts a copy on the
+agent itself for tool and subagent listings.
 
-OpenCode loads global and managed config as well as `opencode.json(c)` and
-`.opencode/opencode.json(c)` in the workdir and its ancestors up to the
-filesystem root. That includes directories above the Git root. Those files
-can supply providers, models, MCP servers, agents, skills, and plugins. Their
-permission rules come before the session's catch-all and later rules, so the
-member's session rules decide the check. Machine-level managed policy can still
-deny more.
+OpenCode reads global and managed configuration as well as `opencode.json(c)`
+and `.opencode/opencode.json(c)` in the workdir and its ancestors, including
+directories above the Git root. You can define providers, models, MCP
+servers, agents, skills and plugins there. When checking a member's
+permissions, OpenCode considers those configuration rules before the
+session rules. A machine administrator can impose further restrictions
+through managed policy.
 
 ### Standard sets and headless behavior
 
-- `readonly` starts with a catch-all deny, then allows `read`, `glob`, and
-  `grep`.
-- `editor` starts with a catch-all deny, then allows `read`, `glob`, `grep`,
-  `edit`, `shell`, `webfetch`, and `websearch`. It explicitly denies
-  `external_directory` and `subagent`.
-- `full` starts with a catch-all allow and still applies the baseline file
-  rules and the `question` deny.
+Choose `readonly` for someone who only needs to examine the files. OpenCode
+then denies actions by default and allows `read`, `glob` and `grep`. With
+`editor`, OpenCode also allows `edit`, `shell`, `webfetch` and `websearch`,
+and explicitly denies `external_directory` and `subagent`. With `full` it
+starts by allowing all actions and still applies the baseline file rules
+and the final deny for `question`.
 
 Use custom `allow` or `deny` rules to adjust a preset. If a check reaches
 `ask`, the headless runner's `permission.evaluate` hook turns it into a deny
@@ -320,8 +343,8 @@ classes.
 
 ### Exact baseline globs and limits
 
-`BASELINE_DENY` denies `read` and `edit` for these `SECRET_GLOBS` from
-[contracts.ts](../contracts.ts).
+The supervisor adds a deny for both `read` and `edit` for each of the
+following patterns. You'll find them under `SECRET_GLOBS` in [contracts.ts](../contracts.ts).
 
 ```text
 ".env*", "**/.env*", "*.env"

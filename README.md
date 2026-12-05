@@ -1,10 +1,11 @@
 # opencodev2-mcp
 
-If you already use OpenCode to review a patch, you can ask the same model
-to look at your checkout from a Codex, Devin, or Claude Code chat. The
-worker gets its own OpenCode session on your machine, and you get its reply
-in the chat where you asked the question. If it finds a test that misses a
-case, you can ask it to trace that case while you read the test yourself.
+You can run OpenCode v2 models from the chat where you're already working,
+whether that's Codex, Devin or Claude Code. When you're tracking down a
+bug, you can ask one model to follow the code and another to read the
+tests. Each reviewer has its own OpenCode session on your machine, so if
+one finds something interesting you can keep talking to that reviewer
+about what it found.
 
 ## Quickstart
 
@@ -47,16 +48,18 @@ to see is missing, check [where the worker looks for it](docs/configuration.md#c
 
 ## Running one agent
 
-Suppose you've changed the retry logic in a queue and would like your usual
-reviewer to look it over. If the reviewer lives in
-`.opencode/agents/reviewer.md`, give `spawn_agent` its name, the project
-directory, and the question you'd ask someone sitting at the same checkout.
+Suppose you've got the same review open in two chats and you send a
+follow-up from each. Could one question overwrite the other? You can try
+this out as a code review of the MCP itself. Save the
+[read-only reviewer](docs/configuration.md#single-agents) as
+`.opencode/agents/team/reviewer.md` in this checkout, then call
+`spawn_agent` with the full path to the checkout in `workdir`.
 
 ```json
 {
-  "agent": { "profile": "reviewer" },
-  "workdir": "/absolute/path/to/project",
-  "packet": "Look at the retry loop in src/queue.ts. Can it submit the same item twice?"
+  "agent": { "profile": "team/reviewer" },
+  "workdir": "/absolute/path/to/opencodev2-mcp",
+  "packet": "In index.ts, what happens if two callers try to write followup-1.txt at the same time? Show me where the second caller handles the collision."
 }
 ```
 
@@ -66,64 +69,79 @@ what the reviewer found. If it points out a path you'd like it to trace,
 send your question to that same task with `panel_send`. By default the
 worker waits an hour after a turn, so you have time to read the code yourself.
 
-A saved profile can supply the model, role, and permissions. For a one-off
-review you can put those settings in the call, or pass `agent.model` to try a
-different model with a familiar profile. Both forms are in the
-[single-agent guide](docs/configuration.md#single-agents).
+For a reviewer you use regularly, you can keep its instructions, model and
+permissions together in the profile. For a one-off job you can write them
+directly in the call. If all you want to change for this run is the model,
+keep the profile and pass `agent.model` alongside its name.
+[Writing a single-agent call](docs/configuration.md#single-agents)
 
 ## How panels work
 
-For a second opinion on the queue, give two reviewers the same patch, or ask
-one to trace the retry loop while the other checks what the tests cover.
-You can find both reviewers by their shared `panel_id`, while each has its
-own task ID, model, OpenCode session, and inbox. Your client talks to the
-supervisor over one stdio connection, and the supervisor starts a separate
-Bun process for each worker.
+You might also want to know whether anyone has tested that collision. With
+a panel you can give one reviewer the inbox code and another the tests, and
+read their answers side by side. The server starts a separate Bun process
+and OpenCode session for each reviewer. You'll get a `panel_id` for the
+pair and a `task_id` for each one, all through the same stdio connection.
 
-Read-only reviewers can work from the same checkout. If two members will
-edit files, prepare a checkout or worktree for each writer before starting
-the panel. The supervisor can create an empty directory at the path you give
-it, so make sure the project files you want each writer to see are there.
+Both reviewers can read the checkout you already have open. If you want
+them to edit files at the same time, prepare a checkout or worktree for
+each writer. The supervisor can create a missing directory, but you'll
+need to put the project files there yourself.
 
 ## Using a panel
 
-Pick each member's `providerID` and `id` from `panel_models`, then call
-`spawn_panel` with an absolute `workdir`, a shared `packet`, and a `members`
-array. Give each member a name and a `model`. The packet is the assignment
-it will read, so include the files to inspect, the limits on edits, and what
-you'd like back. A member's `system` sets its role, while its own `packet`
-can replace the shared assignment. The [panel example](docs/configuration.md#spawning-members)
-shows where those fields go.
+With this checkout open in your usual chat, you could ask for the review this way.
 
-Use `panel_overview` to see how the reviewers are doing. As each one reaches
-`idle` at turn 1, you can read its reply in `panel_results` under `## Turn 1`.
-If a member reports `error` or exits early, look at `last_error` and the
-saved turn before deciding whether to try again. A slow first reply counts
-toward the default 300-second `stall_secs` allowance. You can give a model
-more time at launch. If you see `stale`, check back with `panel_overview` for the runner's
-own timeout or completed turn.
+> Use two read-only OpenCode reviewers. Ask one to trace what happens in
+> `index.ts` when two callers try to write the same follow-up. Ask the other
+> to find the test for that case in `contracts.test.ts`. I'd like the
+> function name and the test name so I can read them together.
 
-If you come back in a new chat, `panel_list` will find the tasks again.
-The supervisor saves the manifest, prompts, status, and replies under
-`~/.opencodev2-mcp/`, where the results remain available after the runners
-exit. For a follow-up, check `resumable` and `linger_expires_at` on the
-member you want, note its current turn, and queue your question through
-the MCP. Several supervisors can do this at the same time without replacing
-one another's prompts. To stop the whole group, use `panel_cancel_panel`.
+When you make the call yourself, put “Can two callers overwrite each
+other's follow-up?” in the shared `packet` so both reviewers know what
+you're trying to find out. In the `system` field for `inbox`, ask where
+the second caller saves its message when the filename it wants is
+already taken. For `tests`, ask what the test reads back from each file.
+[See both reviewers in the `spawn_panel` call](docs/configuration.md#spawning-members).
+
+Use the `panel_id` with `panel_overview` to see how the review is coming
+along. Once both reviewers show `idle` on turn 1, open `panel_results`
+and read the `## Turn 1` reply under each `task_id`. To check their
+answers, look for `publishFollowup` in `index.ts`, then look for `EEXIST`
+in `contracts.test.ts`. Just below it you can see the test read back the
+first caller's message after the second caller tried to use the same name.
+
+If you'd like the test reviewer to explain what happens to the first
+caller's text, use its `task_id` with `panel_send`. Check `resumable` and
+`linger_expires_at` first, and note the current turn so you know which
+reply to read. You can send the question from a new chat if you wish.
+The supervisor keeps the manifest, prompts, status and replies under
+`~/.opencodev2-mcp/`, and you can find the panel again with `panel_list`
+even after the workers have exited.
+
+If a reviewer seems quiet, check `panel_overview` again. The runner allows
+300 seconds without progress by default, including the wait for the
+model's first reply. For a slower model, set `stall_secs` when you start
+the panel. If you see `stale`, check back for the runner's timeout or a
+completed turn. On an error or early exit, read `last_error` and any saved
+reply before you retry. When you're finished with both reviewers, you can
+stop them together with `panel_cancel_panel`.
 
 ## Running a workflow
 
-When one job depends on how another turns out, put the steps in
-`.opencode/workflows/<name>.json`. A reviewer can send a draft back to the
-writer, leave a question for you, or wait until several workers have
-finished before reading their reports. The server keeps track of whose turn
-it is while your chat is closed.
+If the reviewer finds a problem and you'd like the writer to have another
+go, you can put that arrangement in `.opencode/workflows/<name>.json`.
+Choose how many times the writer may revise the draft and who should read
+it if the last review still finds a problem. The server follows those
+instructions between turns, even while your chat is closed.
 
-Check the file with `workflow_validate`, then give `workflow_start` the
-assignment. Keep the `workflow_id` it returns so you can come back with
-`workflow_status` and read a finished step with `workflow_result`. The
-[workflow guide](docs/workflows.md) starts with a handoff you can try
-without making a model call.
+Before starting any workers, check the file with `workflow_validate`.
+When you're ready, pass your assignment to `workflow_start` and keep the
+`workflow_id` from the reply. With that ID you can look in on a review
+with `workflow_status` or read a finished pass with `workflow_result`.
+If you'd like to try answering a question from another chat first, the
+[workflow guide](docs/workflows.md) has a two-question example you can
+run without a model.
 
 ## Tools
 
@@ -144,26 +162,29 @@ See the [tool reference](docs/tools.md) for arguments and response fields.
 
 ## Permissions
 
-For a review, the `readonly` preset gives the worker `read`, `glob`, and
-`grep`. The default `editor` preset also permits `edit`, `shell`, `webfetch`,
-and `websearch`, and explicitly denies `external_directory` and `subagent`.
-If you choose `full`, the worker starts with every action allowed. A saved
-agent takes its starting permissions from its OpenCode profile, including
-the defaults for anything you left open in the file.
+For the two reviewers above, choose `readonly` so they can read files
+and search the checkout with `read`, `glob` and `grep`. When you want a
+worker to change code and run tests, the default `editor` permissions also
+allow `edit`, `shell`, `webfetch` and `websearch`. OpenCode denies
+`external_directory` and `subagent` under that preset. If you choose `full`,
+the worker starts with permission to use every action. For a saved agent,
+the worker reads the profile's permissions and uses the OpenCode defaults
+for anything you left unspecified.
 
-For inline agents and panel members the supervisor assembles the rules in
-the order shown below.
+When you start an inline agent or a panel member, the supervisor assembles
+its rules in the following order.
 
 ```text
 permission_preset -> custom permissions -> BASELINE_DENY -> question deny
 ```
 
-OpenCode takes the last matching rule. The runner applies the finished set
-to the session after loading the agent and project configuration, and child
-sessions inherit those rules. You can supply custom `allow` and `deny`
-entries for individual tools. The worker denies any request still waiting
-for approval, and the standard `readonly` and `editor` presets hide tools
-denied for every resource.
+If you give an inline reviewer permission to run a particular command,
+the worker includes that rule when it opens the session. OpenCode checks
+the rules in order and uses the last match, so it still enforces the
+baseline read and edit restrictions and the final deny for `question`.
+Child sessions inherit the same rules. The worker denies requests that
+would otherwise need approval, and OpenCode hides tools it denies for
+every resource under the standard `readonly` and `editor` presets.
 
 Keep secrets out of the working copy. The baseline patterns catch common
 key and credential files on direct reads and edits, while search results,

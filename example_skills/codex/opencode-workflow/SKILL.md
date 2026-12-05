@@ -40,8 +40,8 @@ return the file and validation result at that point.
 3. At `waiting.type: input`, show the user `waiting.prompt` and the available
    `choices`. When they answer, call `workflow_answer` with `workflow_id`,
    `attempt: waiting.attempt`, and their `answer`. Include the exact
-   `outcome` key when choices are present. A timed wait carries an `until`
-   timestamp and advances on its own.
+   `outcome` key when choices are present. For a timed wait, read `waiting.until` to find
+   out when the driver will continue.
 4. Use `workflow_control({ workflow_id, action })` for `pause`, `resume`,
    or `cancel`. Check status for acknowledgement. Resume also recovers a run
    whose driver stopped. At `interrupted`, read `error` and the recorded

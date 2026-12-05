@@ -1,11 +1,11 @@
 # Running a workflow
 
 Suppose a reviewer has sent a draft back twice and you'd like someone
-else to make the call on a third pass. Put the reviewer's choices and the
-visit limit in a workflow file, and the server can hand the draft to the
-right person even after you've closed the chat. A workflow can also pause
-for your answer, wait until a deadline, or collect several workers' reports
-before starting the next step.
+else to make the call if the third draft still needs work. In a workflow
+file you can name the writer, reviewer and editor, tell the server how
+many revisions to allow, and choose which verdict should send the work
+to the editor. Once you start the run, you can close the chat and come
+back later to read the decision.
 
 For a first run, try the maintenance-window example in the
 [ruleset guide](../example_skills/codex/opencode-workflow/references/rulesets.md).
@@ -33,11 +33,12 @@ the ruleset guide in the skill itself.
 | `workflow_answer` | `{ workflow_id, attempt, answer, outcome? }` | `{ workflow_id, attempt, accepted }`. Use the attempt number from the open input gate. |
 | `workflow_control` | `{ workflow_id, action }` | `{ workflow_id, requested }` for `pause`, `resume`, or `cancel`. Read status for the result. |
 
-`workdir` is an existing absolute directory. `ruleset` accepts a saved
-file name without its extension or an inline JSON object. `packet` is the
-original assignment. `stall_secs` defaults to 300 seconds without observed
-progress during an agent turn. Human gates wait for an answer and timed
-steps have their own deadline.
+Use the absolute path to an existing directory for `workdir`. In `ruleset`
+you can give the name of a saved file without its extension or supply the
+rules as a JSON object. Write the original assignment in `packet`. The
+runner normally waits up to 300 seconds for progress during an agent
+turn. Change `stall_secs` if the model needs longer. The driver can still
+wait for you to answer a question or for a timed step to reach its deadline.
 
 ## Reading state
 
@@ -53,10 +54,10 @@ If a reviewer gets the same draft twice, find both visits in `attempts`.
 Each entry records the step, its visit count, a run-wide attempt number,
 worker IDs, times when known, and the selected `outcome`, `next` or `error`.
 Use the attempt number with `workflow_result` to read that particular pass.
-When a visit limit sends work elsewhere, `exhausted` records the skipped
-step and its destination. For parallel work, the task IDs follow the order
-of `jobs`, so you can match each `panel_status` or `panel_result` to the
-worker you asked.
+If the driver has already visited a step the allowed number of times, it
+records the skipped step and its destination in `exhausted`. For parallel
+work you'll find the task IDs in the order you listed the jobs. Use one
+of those IDs with `panel_status` or `panel_result` to check on a worker.
 
 A finished run shows `completed`, `failed`, or `cancelled`. If it shows
 `interrupted`, read the error and recorded task IDs before using `resume`

@@ -37,11 +37,13 @@ runtime variant.
 
 ### `spawn_agent`
 
-Pass `agent`, `packet`, and `workdir`. Use either form of `agent` below.
+Pass the assignment in `packet` and the directory where the worker should
+run in `workdir`. For `agent`, choose a saved profile or describe the worker
+you want for this run.
 
 | Agent | Fields |
 | --- | --- |
-| Saved OpenCode profile | `{ profile, name?, model? }`. Give the OpenCode ID, such as `team/reviewer`. The task name defaults to the last part of that ID. The optional model replaces the profile's model for this run. |
+| Saved OpenCode profile | `{ profile, name?, model? }`. Give the OpenCode ID, such as `team/reviewer`. The task name defaults to the last part of that ID. Pass `model` here to run the profile with a different model. |
 | Inline | `{ name, model, system?, description?, permission_preset?, permissions? }`. These use the panel member field shapes. |
 
 The packet and workdir belong at the top level in both forms. The optional
@@ -68,10 +70,12 @@ The response is `{ panel_id, manifest_path, spawned }`. Each entry in
 The call returns once the processes are created, so check status to see how
 far they get through SDK startup and the first turn.
 
-If spawning only partly works, the call sets `isError` and returns the same
-shape with any members that got started. They may still be running, and you
-can use the manifest to find IDs assigned to members the server never
-started. A failure before manifest creation may come back as text alone.
+If the supervisor starts one reviewer and then fails to start the next,
+it returns `isError` with the same fields and the list of members it did
+start. Check those task IDs before trying again. The supervisor assigns
+IDs to the whole group before it launches anyone, so even the member that
+failed to start has an entry in the manifest. If the supervisor couldn't
+create the manifest in the first place, you may get only an error message.
 
 ## Watch and collect
 
@@ -123,19 +127,23 @@ for what the runner can save when an output is late or missing.
 | `panel_send` | `{ task_id, text }` | `{ task_id, queued }` |
 | `panel_broadcast` | `{ panel_id, text }` | `{ panel_id, queued: [{ task_id, queued }] }` |
 
-A `queued` token such as `followup-1` names the prompt just published,
-without the `.txt` extension. A send requires a live PID and a status other
-than `exited` or `cancelled`. It can queue behind a running turn even while
-`resumable` is false.
+If you send another question while a reviewer is reading files, the
+supervisor can queue it for the next turn. It checks that the PID is live
+and that the worker has neither exited nor been cancelled. This allows
+you to queue a question during a running turn even when `resumable` is
+false.
 
-Broadcast queues a prompt for each eligible live member and returns an error
-if none qualify. After a partial failure, earlier members may already have
-their prompts. Retrying can queue another copy. See
-[follow-up publication](internals.md#multi-process-safe-follow-ups).
+For example, `queued: "followup-1"` means the supervisor wrote
+`followup-1.txt` in the worker's inbox. Note the current turn when you
+send the question and look for a later turn in `panel_result` to see
+whether the worker answered. Writing to the inbox leaves the linger
+deadline unchanged, and a worker can exit with a question still in its inbox.
 
-Record the current turn before sending and watch for a later one. A prompt
-can stay queued when a runner exits. Queuing alone leaves the linger timer
-as is.
+With `panel_broadcast` the supervisor queues the prompt separately for
+each eligible member. It reports an error if none qualify. If it stops
+partway through the panel, check which workers already have the question
+before retrying, or they may receive it twice.
+[How the supervisor writes follow-ups](internals.md#multi-process-safe-follow-ups)
 
 ## Stop and clean up
 

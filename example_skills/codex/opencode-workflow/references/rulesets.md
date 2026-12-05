@@ -37,10 +37,12 @@ The former ends the run successfully and the latter records a failed run.
 
 ## Steps and transitions
 
-A ruleset needs `version: 1`, a display `name`, and an ordered, nonempty
-`steps` array. The first step runs first unless `start` names another one.
-Step IDs and outcome keys use 1 to 80 ASCII letters, digits, dots, hyphens,
-or underscores, starting with a letter or digit. Give each step a unique ID.
+Set `version` to `1`, give the ruleset a display `name` and write the
+`steps` in the order you want to run them. Include at least one step. To
+begin somewhere else, give the driver that step's ID in `start`. Use a
+unique ID for each step. For IDs and outcome keys, use 1 to 80 ASCII
+letters, digits, dots, hyphens or underscores, starting with a letter
+or digit.
 
 | Step type | Required fields besides `id` and `type` | Optional fields specific to this kind of step |
 | --- | --- | --- |
@@ -106,19 +108,21 @@ last review and makes the final call.
 
 ## Passing work between steps
 
-Each agent or input receives the original packet, the most recent finished
-non-timer step's output, and its own prompt. Use `include: ["step-id"]` to
-add the latest finished visit to another step. A reference to an unvisited
-step is an execution error and follows `on_error`. After a failure, the
-handoff carries the saved error details. Files edited in a workdir remain
-available to later workers using that directory.
+When the driver prepares a prompt for a worker or a question for you,
+it includes the original assignment, the output from the last finished
+step other than a timer, and the current step's prompt. To give a reviewer
+the writer's most recent draft as well, use `include: ["draft"]`. If the
+writer hasn't finished a visit yet, the driver follows `on_error` and
+sends the error details to the next step. Later workers can also open
+any files an earlier worker edited in the same checkout.
 
-A parallel step starts its declared jobs together and waits for all of
-them. On success the joined report lists each job ID and output in the
-order given in `jobs`. A job failure takes the group's `on_error` route.
-The status record includes each task ID for individual inspection. Give
-concurrent writers separate prepared checkouts if their changes overlap.
-Use a following agent or input step when the group needs a verdict.
+For parallel work, the driver starts all the jobs together and waits
+until every worker has finished. You can read their replies in the order
+you listed them in `jobs`, or use the task ID in the status record to
+inspect one worker. If any job fails, the driver follows the group's
+`on_error` route. Give writers separate prepared checkouts if their edits
+overlap. To have someone decide what to do with the group's findings,
+put an agent or input step after the group.
 
 ## Waiting and recovery
 

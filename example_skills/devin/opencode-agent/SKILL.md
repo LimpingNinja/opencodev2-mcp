@@ -100,25 +100,28 @@ Checks the worker should meet before it finishes.
 For an inline agent, always set `permission_preset` explicitly so the tool
 rules match the packet.
 
-- `readonly` denies by default and allows `read`, `glob`, and `grep`. Use
-  it for a file review.
-- `editor`, the server default, also allows `edit`, `shell`, `webfetch`,
-  and `websearch`. It explicitly denies `external_directory` and
-  `subagent`. Use it for authorized edits or command runs.
-- `full` allows by default. The baseline read/edit rules and the final
-  `question` deny still apply. Use a specific custom rule if the task only
-  needs one permission beyond its preset.
+For a file review, choose `readonly`. OpenCode then denies actions by
+default and allows the reviewer to open files with `read` and search
+with `glob` and `grep`. When the user asks for edits or commands, choose
+`editor` (the server default) to allow `edit`, `shell`, `webfetch` and
+`websearch` as well. OpenCode explicitly denies `external_directory` and
+`subagent` under `editor`.
+
+With `full`, OpenCode allows actions by default and still checks the
+baseline read and edit rules and the final deny for `question`. If the
+worker only needs one extra permission, you can grant it with a custom
+rule on the preset you're already using.
 
 ```text
 permission_preset -> custom permissions -> BASELINE_DENY -> question deny
 ```
 
-Custom `permissions` is an ordered array of `{ action, resource, effect }`
-with `effect` as `allow` or `deny` (`ask` is rejected). Custom rules can
-narrow or widen the preset. OpenCode picks the last matching rule, so the
-baseline and final question denies still win. The runner applies the
-resolved rules at session creation after agent and config rules. Children
-inherit the session policy. The headless runner converts any remaining
+Give custom rules in `permissions` as an ordered array of
+`{ action, resource, effect }`. For `effect`, choose `allow` or `deny`.
+The server rejects `ask` here. When the runner opens the session, it adds
+the resolved rules after the agent and configuration rules. OpenCode uses
+the last match, so it enforces the baseline file restrictions and the
+final deny for `question`. Child sessions inherit the same policy. The headless runner converts any remaining
 `ask` into an immediate deny and logs `permission_ask_denied` in
 `events.jsonl`. Follow-ups carry prompt text only, so changing permissions
 takes a new worker.
@@ -162,7 +165,7 @@ filesystem sandbox.
 
 Saved profiles use OpenCode's effective profile permissions, including
 OpenCode defaults and project config, which can allow more than the
-`editor` preset. Native `ask` rules become `deny` in their original order.
+`editor` preset. The worker converts each native `ask` to `deny` in place.
 The baseline secret read/edit denies and the question deny still come
 last. A saved profile cannot take `permission_preset` or `permissions` in
 the `spawn_agent` call. Edit the profile file when its rules need to change.
@@ -216,8 +219,8 @@ profile ID, the two model fields when supplied, and the five packet sections.
 Set both timers in seconds at the top of the call. `linger_secs` defaults
 to 3600 seconds between turns, though about 300 usually leaves enough time
 to collect a one-off reply. `stall_secs` defaults to 300 seconds without
-observed progress during a turn. Zero gives a zero-length window, and
-both timers accept finite, non-negative values.
+observed progress during a turn. If you choose 0, the worker has no time to wait.
+Use finite, non-negative numbers for both timers.
 
 Make one `spawn_agent` call for the requested run. For an inline
 review, fill in the provider and model IDs in this example.
